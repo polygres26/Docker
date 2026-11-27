@@ -1185,7 +1185,7 @@ aws sqs receive-message \                          # SQS wire
         <a href="/warp/#security">Security</a> for the full scope.
       </p>
 
-      <h3 class="subhead" id="distributed-cache">Cache once. Access across protocols.<a class="permalink" href="#distributed-cache" aria-label="Link to this section">#</a></h3>
+      <h3 class="subhead" id="distributed-cache">Cache once. Invalidated at commit.<a class="permalink" href="#distributed-cache" aria-label="Link to this section">#</a></h3>
       <p class="rttNote">
         A row that DynamoDB's <code>GetItem</code> cached is served to a SQL <code>SELECT</code> by the
         same key without another Postgres round trip, and a SQL <code>UPDATE</code> or
