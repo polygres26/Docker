@@ -38,6 +38,7 @@ public final class StatementPipeline {
 
     private final PipelineChain chain;
     private final Tracer tracer;
+    private final SessionCacheContext sessionCache;
 
     public StatementPipeline(List<PipelineStage> stages, BackendExecutor terminal) {
         this(stages, terminal, liveTracer());
@@ -49,12 +50,26 @@ public final class StatementPipeline {
      * a real OTLP network collector. */
     StatementPipeline(List<PipelineStage> stages, BackendExecutor terminal, Tracer tracer) {
         this.tracer = tracer;
+        // One per pipeline, which every wire front end builds once per client session.
+        this.sessionCache = new SessionCacheContext();
+        if (terminal instanceof RoutingBackendExecutor routing) {
+            routing.attachSessionCache(sessionCache);
+        }
         this.chain = tracer != null
                 ? buildTracedChain(List.copyOf(stages), 0, terminal, tracer)
                 : buildChain(List.copyOf(stages), 0, terminal);
     }
 
+    /** The transaction/backend context of the session this pipeline serves; front ends that manage a
+     * transaction themselves (orawire) report its boundaries here. */
+    public SessionCacheContext sessionCache() {
+        return sessionCache;
+    }
+
     public ExecutionResult execute(Statement statement) throws SQLException {
+        if (statement.sessionCache() == null) {
+            statement = statement.withSessionCache(sessionCache);
+        }
         if (tracer == null) {
             return chain.proceed(statement);
         }

@@ -2812,22 +2812,70 @@ after the table below for what actually protects against staleness in that case.
 
 **`CacheStage`** (`cluster/CacheStage.java`) is three tiers in one class, all Ignite-backed:
 
-- **Result cache** — caches any `SELECT` whose SQL text matches a configured table name
-  (`WARP_CACHE_TABLES`), keyed by `tenantId|targetBackend|sqlText|bindParams|accessContext`.
-  Invalidated **synchronously**, in the same `handle()` call as the write: any `INSERT`/`UPDATE`/
-  `DELETE`/`CREATE`/`ALTER`/`DROP`/`TRUNCATE` statement's target table is extracted and every cached
-  result indexed under that table name is dropped, via a companion index cache — table-name-based,
-  not physical-row-based, so it doesn't need to know which protocol wrote the row. `WARP_CACHE_TTL_MS`
-  (default 30s) is a backstop, not the primary mechanism.
+- **Result cache** — caches a plain `SELECT` / `WITH … SELECT` that mentions a configured table
+  (`WARP_CACHE_TABLES`). An entry is keyed by: the user, roles and attributes of the session (unless
+  `WARP_CACHE_SHARE_ACROSS_USERS=true`); the tenant; the routed backend, plus the backend identity the
+  session itself reports (orawire in Bridge mode tags every statement target `default`, so the session
+  says whether a real Oracle or a Postgres answers); the source protocol (unless
+  `WARP_CACHE_SHARE_ACROSS_PROTOCOLS=true`); the SQL text; the *typed* bind values; and a **generation
+  token** per table the query mentions (below). A join is therefore invalidated by a write to *any* of
+  its tables, not only the first one in its `FROM`.
+  Never cached, and never answered from the cache: locking reads (`FOR UPDATE`/`FOR SHARE`), `SELECT …
+  INTO`, a writable CTE, several statements in one string, and any query that calls a volatile or
+  side-effecting function (`nextval`, `random`, `uuid`, `sys_guid`, `last_insert_id`, `dbms_*`, …).
+  `/api/cache/stats` reports these under the bypass reason `not_cacheable`.
+  Invalidated **synchronously**: any write — `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `REPLACE`,
+  `TRUNCATE`, a writable CTE, DDL — drops every cached result that mentions a table the statement
+  names (matched by name anywhere in the text, so quoted and schema-qualified names count).
+  `WARP_CACHE_TTL_MS` (default 30s) is a backstop, not the primary mechanism.
 - **Generic-PK row cache** — exact-key point lookups (`SELECT ... WHERE pk_col = ?` covering every
   real JDBC primary-key column, discovered via `PrimaryKeyCatalog`) for tables with a real PK. Row
-  identity is physical table name + PK values, case-folded to handle Oracle's uppercase vs.
-  Postgres's lowercase identifier folding — this is exactly the mechanism that lets a pgwire `UPDATE`
-  invalidate a row a mywire `SELECT` had cached. Invalidated synchronously for any UPDATE/DELETE
-  whose WHERE clause is exactly the PK columns.
+  identity is backend + table + PK values + the table's generation token, case-folded to handle
+  Oracle's uppercase vs. Postgres's lowercase identifier folding — this is exactly the mechanism that
+  lets a pgwire `UPDATE` invalidate a row a mywire `SELECT` had cached. One entry holds every
+  *variant* asked for that row (a different column list, a masked view, another user), so a masked
+  and an unmasked read of the same row never collide and a point write removes them all. An
+  `UPDATE`/`DELETE` whose WHERE clause is exactly the PK columns removes just that row. Every other
+  write to the table — including an `INSERT`, which also clears a cached "no such row" — drops the
+  table's PK entries.
 - **Shared `RowCache`** — dynamowire's and mongowire's fixed-shape physical row cache, ALSO read
   by `CacheStage`'s own SQL-side fast path when a SELECT matches dynamowire's `(pk, sk, item)` or
   mongowire's `(id, doc)` table shape (see below).
+
+**Correctness rules** (what a cache entry is, who may see it, when a write invalidates it):
+
+- **Generation tokens.** Every key contains one token per table it depends on (a small replicated
+  Ignite cache, `warp-cache-generations`). Invalidating a table replaces its token, so every entry
+  built before the write becomes unreachable *at once* — including one a slow read is still in the
+  middle of storing, which is the race that deleting entries cannot close. The entries are also
+  removed physically (an index of keys per table) to free memory; whatever is missed expires at the TTL.
+- **Transactions.** Outside a transaction a write invalidates as soon as it succeeds. Inside one it
+  is **held until `COMMIT` and dropped on `ROLLBACK`**: nobody else can see it before then, so their
+  cached copies are still right, and a rolled-back write must not empty the cache. Reads inside a
+  transaction bypass the cache (reason `in_transaction`) and never store anything, so a transaction's
+  own uncommitted rows are never handed to another session; `WARP_CACHE_READS_IN_TRANSACTIONS=true`
+  lets them be *answered* from the cache (never stored). A session that has written a table and not
+  committed reads that table from the backend (reason `pending_write`). DDL commits implicitly on
+  Oracle and MySQL, so it applies immediately and takes the earlier writes with it. orawire follows
+  Oracle's model: every session is in an implicit transaction, ended by the client's commit flag, a
+  `COMMIT` call, or a rollback.
+- **Stored procedures and anonymous blocks.** `CALL`, `EXEC`/`EXECUTE`, `DO`, `DECLARE` and a PL/SQL
+  block may change any table, so each one invalidates **every** tier (a failed one too — it may have
+  run half its body). That is correct but blunt; declaring the tables a procedure writes is the planned
+  refinement. A plain `SELECT my_function()` whose body writes is *not* detected.
+- **Settings.** `WARP_CACHE_SHARE_ACROSS_USERS` (default `false`: two users with different grants,
+  row-level security or masking never share an entry), `WARP_CACHE_SHARE_ACROSS_PROTOCOLS` (default
+  `false`: an Oracle-, MySQL- or SQL Server-emulating session runs with the emulation layer on, so the
+  same text can mean something different than for a plain Postgres client), and
+  `WARP_CACHE_READS_IN_TRANSACTIONS` (default `false`). The point-lookup tier shared with dynamowire
+  and mongowire is keyed by physical table and key, not by protocol, and is unaffected by the
+  protocol setting.
+- **Known limits.** A write that does not go through Warp is not seen (see the out-of-band section
+  below); neither is a write through a **view** or a **trigger** to a table the query does not name.
+  An exact-key point write removes one row, and a read that began before that commit can still store
+  its pre-commit answer for that one row until the TTL — a window of one backend round trip; every
+  other write form is closed by the generation token. In a cluster the tokens are replicated, so the
+  same rules hold across nodes; without `WARP_CLUSTER_ENABLED` each node has its own cache.
 
 **`RowCache`** (`cluster/RowCache.java`) is one Ignite cache instance shared by dynamowire, mongowire,
 and `CacheStage`'s SQL fast path — not three separate caches. Keyed by physical table name + PK +
@@ -3515,7 +3563,7 @@ multi-AZ caveat) backs three independent caches, one per data shape:
 
 | Cache | Backs | Key | What it stores | Invalidated by |
 |---|---|---|---|---|
-| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | tenant + backend + normalized SQL + binds | full `ExecutionResult` (rows), via `ObjectOutputStream` | write statements matching `WARP_CACHE_TABLES` |
+| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | user/roles/attributes + tenant + backend + protocol + SQL + typed binds + per-table generation | full `ExecutionResult` (rows), via `ObjectOutputStream` | any write naming a `WARP_CACHE_TABLES` table, at commit inside a transaction (§8.2.1 *Correctness rules*) |
 | `DynamoCache` | dynamowire | table + partition/sort key | the item's JSON | `PutItem`/`DeleteItem`/`UpdateItem` on that key |
 | `MongoCache` | mongowire | db + collection + `_id` | the `Document` object directly | `updateMany`/`deleteMany` on that `_id` |
 

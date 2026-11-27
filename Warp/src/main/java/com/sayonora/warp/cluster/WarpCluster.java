@@ -232,6 +232,17 @@ public final class WarpCluster {
         return ignite.getOrCreateCache(cfg);
     }
 
+    /**
+     * A small cache every node holds in full, so a read of it never leaves the node. For data that is
+     * read on every request and written rarely (cache generation tokens).
+     */
+    public <T> IgniteCache<String, T> getOrCreateReplicatedCache(String name) {
+        if (ignite == null) {
+            throw new IllegalStateException("cluster is disabled — WARP_CLUSTER_ENABLED not set");
+        }
+        return ignite.getOrCreateCache(new CacheConfiguration<String, T>(name).setCacheMode(CacheMode.REPLICATED));
+    }
+
     // WARP_CLUSTER_CACHE_BACKUPS: how many backup copies Ignite keeps of each cache entry,
     // in addition to the primary -- 1 (the prior hardcoded default) means every entry survives
     // exactly one node/AZ loss; raise it for a larger multi-AZ deployment that wants to survive

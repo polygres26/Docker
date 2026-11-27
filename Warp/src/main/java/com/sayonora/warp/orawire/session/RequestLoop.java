@@ -235,6 +235,9 @@ public final class RequestLoop {
                 com.sayonora.warp.core.RouterStage.shardRulesIn(sharedStages), com.sayonora.warp.core.RouterStage.tableShardRulesIn(sharedStages))
                 .withFederationSupport(com.sayonora.warp.core.RouterStage.statisticsStoreIn(sharedStages),
                         com.sayonora.warp.core.RouterStage.planStoreIn(sharedStages)));
+        // An Oracle session never autocommits on its own: a write stays uncommitted until the client sends
+        // COMMIT. Tell the result cache, so it holds the write's invalidation back until then.
+        this.reusablePipeline.sessionCache().setImplicitTransactions(true);
         // See nativeOciAckShape's own javadoc: known correct at login time (unlike
         // usedNativeOciExecuteFallback, which stays reactive-only -- see its own javadoc history).
         this.nativeOciAckShape = reader.isAnoEligible();
@@ -376,6 +379,7 @@ public final class RequestLoop {
                 }
             } else if (functionCode == TtcConstants.FUNC_ROLLBACK) {
                 transactionDirty = false;
+                reusablePipeline.sessionCache().rollback();
                 if (xaTransaction != null) {
                     xaTransaction.rollback();
                 } else {
@@ -949,6 +953,7 @@ public final class RequestLoop {
 
     private void rollbackAfterStatementError() {
         transactionDirty = false;
+        reusablePipeline.sessionCache().rollback();
         try {
             pgConnection.rollback();
         } catch (SQLException rollbackFailure) {
@@ -973,16 +978,22 @@ public final class RequestLoop {
 
     private void commitAll() throws SQLException {
         transactionDirty = false;
-        if (xaTransaction != null) {
-            xaTransaction.commit();
-        } else {
-            pgConnection.commit();
-            if (oracleConnection != null) {
-                runShadow(oracleConnection::commit, "commit");
+        try {
+            if (xaTransaction != null) {
+                xaTransaction.commit();
+            } else {
+                pgConnection.commit();
+                if (oracleConnection != null) {
+                    runShadow(oracleConnection::commit, "commit");
+                }
+                for (Connection replica : replicaConnections) {
+                    runShadow(replica::commit, "commit");
+                }
             }
-            for (Connection replica : replicaConnections) {
-                runShadow(replica::commit, "commit");
-            }
+        } finally {
+            // Also when the COMMIT threw: it may have applied on some backends, and over-invalidating
+            // only costs a cache miss.
+            reusablePipeline.sessionCache().commit();
         }
     }
 
@@ -1517,6 +1528,10 @@ public final class RequestLoop {
         // A statement with no bind rows at all (found live: "SELECT pg_sleep(0.1) FROM dual") used to skip this loop
         // entirely, leave `result` null and die with a NullPointerException that hung the session. Run it once,
         // with no binds -- a statement that really needs binds then fails with the backend's own clear error.
+        // Bridge mode and dual-exec authority report every statement as target "default" whether the
+        // connection behind it is Postgres or a real Oracle: tell the result cache which, or the same SQL
+        // text from an Oracle-backed and a Postgres-backed session would share one cache entry.
+        reusablePipeline.sessionCache().setKeyScope(authoritativeIsOracle ? "oracle" : "");
         List<List<BindParam>> bindRowsToRun = request.bindRows.isEmpty() ? List.of(List.<BindParam>of()) : request.bindRows;
         for (List<BindParam> bindRow : bindRowsToRun) {
             List<Object> binds = orderedBindValues(bindRow, rewritten.placeholderToBindIndex());
@@ -1528,6 +1543,8 @@ public final class RequestLoop {
                 } finally {
                     primaryConn.setAutoCommit(false);
                 }
+                // The statement committed itself (and anything pending before it).
+                reusablePipeline.sessionCache().commit();
             } else {
                 result = reusablePipeline.execute(statement);
             }

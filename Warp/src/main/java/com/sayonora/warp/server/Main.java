@@ -282,6 +282,10 @@ public final class Main {
                 : (needsLocalIgniteForKvCache ? startLocalCacheCluster() : cluster);
         CacheStage cacheStage = CacheStage.fromConfigOrNull(cacheCluster, cacheTables, cacheTtlMs);
         if (cacheStage != null) {
+            // Both default to off: see CacheStage's own comments on why each is the safe setting.
+            cacheStage.setShareAcrossUsers("true".equalsIgnoreCase(System.getenv("WARP_CACHE_SHARE_ACROSS_USERS")));
+            cacheStage.setShareAcrossProtocols("true".equalsIgnoreCase(System.getenv("WARP_CACHE_SHARE_ACROSS_PROTOCOLS")));
+            cacheStage.setReadsInTransactions("true".equalsIgnoreCase(System.getenv("WARP_CACHE_READS_IN_TRANSACTIONS")));
             log.info("result cache enabled: tables=[{}] ttlMs={}", cacheTables,
                     cacheTtlMs == null ? "30000" : cacheTtlMs);
         } else {
