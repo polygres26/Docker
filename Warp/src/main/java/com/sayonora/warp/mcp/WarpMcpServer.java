@@ -11,10 +11,11 @@ import com.sayonora.warp.core.BackendCatalogDiscovery;
 import com.sayonora.warp.core.BackendRegistry;
 import com.sayonora.warp.core.BackendScope;
 import com.sayonora.warp.core.ExecutionResult;
+import com.sayonora.warp.core.ExternalCallPolicy;
+import com.sayonora.warp.core.FirewallStage;
 import com.sayonora.warp.core.JdbcBackendExecutor;
 import com.sayonora.warp.core.PipelineStage;
 import com.sayonora.warp.core.RouterStage;
-import com.sayonora.warp.core.SchemaFederationStage;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.mssqlwire.MssqlBackendConnections;
@@ -1532,7 +1533,7 @@ public final class WarpMcpServer {
                             requireString(arguments, "table"), requireString(arguments, "column"),
                             arguments.has("threshold") ? arguments.get("threshold").getAsDouble() : 3.0,
                             positiveIntArg(arguments, "limit", 50, 1000)), accessContext);
-                    case "explain_sql" -> runExplainSql(backend, requireString(arguments, "sql"));
+                    case "explain_sql" -> runExplainSql(backend, requireString(arguments, "sql"), accessContext);
                     default -> runRegisteredTool(backend, toolName, arguments, accessContext);
                 };
                 isError = !result.success();
@@ -1655,33 +1656,20 @@ public final class WarpMcpServer {
         // query_federated must never be able to resolve a table onto a backend outside its own
         // McpScope, or the "endpoint-level boundary" this class exists for would be fake for
         // exactly the tool that most needs it enforced.
-        List<BackendCatalogDiscovery.DiscoveredTable> discovered = scopedDiscoveredTables();
+        Map<String, List<BackendCatalogDiscovery.DiscoveredTable>> catalog =
+                BackendCatalogDiscovery.byTableNameLowercase(scopedDiscoveredTables());
+        // Only to word the note; the pipeline below resolves the statement again, after its policy stages.
         com.sayonora.warp.core.SchemaAutoDiscovery.Resolution auto = com.sayonora.warp.core.SchemaAutoDiscovery.resolve(
-                sql, backendRegistry, BackendCatalogDiscovery.byTableNameLowercase(discovered),
+                sql, backendRegistry, catalog,
                 RouterStage.tableShardBackendNames(RouterStage.tableShardRulesIn(sharedStages)));
-        if (auto.ambiguous()) {
-            return new ResultWithNote(new AdHocQueryRunner.Result(false, false, List.of(), List.of(), 0,
-                    "42P09", "table \"" + auto.ambiguousTable() + "\" is ambiguous: " + auto.ambiguousMessage()), null);
-        }
-        AdHocQueryRunner.Result result;
-        String autoDiscoveryNote;
-        if (auto.federated()) {
-            try {
-                Statement statement = new Statement("default", SourceDialect.MCP, auto.rewrittenSql(), List.of(),
-                        "default", null, accessContext);
-                ExecutionResult execResult = new SchemaFederationStage(List.of(), backendRegistry)
-                        .executeWithMounts(auto.mounts(), statement);
-                result = AdHocQueryRunner.Result.ofSuccess(execResult);
-            } catch (SQLException e) {
-                result = AdHocQueryRunner.Result.ofError(e);
-            }
-            autoDiscoveryNote = "Auto-discovered and federated across " + auto.mounts().size()
-                    + " backend(s) with NO WARP_ROUTER_SCHEMA_RULES configuration needed: "
-                    + String.join(", ", auto.mounts().keySet()) + ".";
-        } else {
-            result = runSql(backend, sql, accessContext);
-            autoDiscoveryNote = null;
-        }
+        // Never a federated connection opened from here: that would skip the firewall, access control and capture.
+        AdHocQueryRunner.Result result = runSql(backend, sql, List.of(), accessContext,
+                com.sayonora.warp.core.SchemaAutoDiscoveryStage.overCatalog(sharedStages, backendRegistry, catalog));
+        String autoDiscoveryNote = auto.federated() && result.success()
+                ? "Auto-discovered and federated across " + auto.mounts().size()
+                        + " backend(s) with NO WARP_ROUTER_SCHEMA_RULES configuration needed: "
+                        + String.join(", ", auto.mounts().keySet()) + "."
+                : null;
 
         // A SEPARATE, config-declared mechanism can also make a query cross backends -- see
         // SchemaFederationStage's own javadoc distinguishing its heterogeneous "each backend holds
@@ -1699,7 +1687,7 @@ public final class WarpMcpServer {
             configured.add(schemaRules.size() + " schema-federation rule(s): " + String.join(", ", schemaNames));
         }
         String configuredNote = configured.isEmpty()
-                ? (autoDiscoveryNote == null
+                ? (!auto.federated() && !auto.ambiguous()
                         ? "No shard group or schema-federation rule is configured on this gateway "
                                 + "(WARP_SHARD_BACKENDS/WARP_TABLE_SHARDS or WARP_ROUTER_SCHEMA_RULES), and "
                                 + "auto-discovery found this query touches at most one backend -- it ran against "
@@ -1733,13 +1721,18 @@ public final class WarpMcpServer {
      */
     private AdHocQueryRunner.Result runSql(Connection backend, String sql, List<Object> bindParams,
             com.sayonora.warp.core.AccessContext accessContext) {
+        return runSql(backend, sql, bindParams, accessContext, sharedStages);
+    }
+
+    private AdHocQueryRunner.Result runSql(Connection backend, String sql, List<Object> bindParams,
+            com.sayonora.warp.core.AccessContext accessContext, List<PipelineStage> stages) {
         ExecutionTarget target;
         try {
             target = executionTargetFor(currentScope());
         } catch (SQLException e) {
             return AdHocQueryRunner.Result.ofError(e);
         }
-        return AdHocQueryRunner.run(backend, sharedStages, backendRegistry, "default", sql, bindParams, accessContext,
+        return AdHocQueryRunner.run(backend, stages, backendRegistry, "default", sql, bindParams, accessContext,
                 null, target.pinnedBackend(), target.dialect(), target.scope());
     }
 
@@ -2328,11 +2321,28 @@ public final class WarpMcpServer {
      * (not through {@link JdbcBackendExecutor}, which caches one {@link java.sql.PreparedStatement}
      * per SQL text and isn't built for a "run this control statement, then read this different
      * query" pair sharing session state).
+     *
+     * <p>The firewall judges the caller's statement as written in every mode: a rule on a statement type or
+     * on the start of the text would not recognise it behind {@code EXPLAIN}. Postgres and MySQL then run
+     * the {@code EXPLAIN} through the pipeline, where row filters and column masks rewrite it. Oracle and
+     * SQL Server run it outside the pipeline, as sent, so access control too judges it here and refuses
+     * whatever it could only allow by rewriting ({@link ExternalCallPolicy}).
      */
-    private AdHocQueryRunner.Result runExplainSql(Connection backend, String sql) throws SQLException {
-        return switch (options.mcpBackendMode()) {
-            case POSTGRES -> runSql(backend, "EXPLAIN (FORMAT JSON) " + sql, com.sayonora.warp.core.AccessContext.ANONYMOUS);
-            case MYSQL -> runSql(backend, "EXPLAIN FORMAT=JSON " + sql, com.sayonora.warp.core.AccessContext.ANONYMOUS);
+    private AdHocQueryRunner.Result runExplainSql(Connection backend, String sql,
+            com.sayonora.warp.core.AccessContext accessContext) throws SQLException {
+        McpBackendMode mode = options.mcpBackendMode();
+        boolean throughPipeline = mode == McpBackendMode.POSTGRES || mode == McpBackendMode.MYSQL;
+        ExecutionTarget target = executionTargetFor(currentScope());
+        Statement asWritten = new Statement("default", target.dialect(), sql, List.of(), "default",
+                target.pinnedBackend(), accessContext, target.scope());
+        for (PipelineStage stage : sharedStages) {
+            if (stage instanceof ExternalCallPolicy policy && (!throughPipeline || stage instanceof FirewallStage)) {
+                policy.checkExternal(asWritten);
+            }
+        }
+        return switch (mode) {
+            case POSTGRES -> runSql(backend, "EXPLAIN (FORMAT JSON) " + sql, accessContext);
+            case MYSQL -> runSql(backend, "EXPLAIN FORMAT=JSON " + sql, accessContext);
             case ORACLE -> runOracleExplain(backend, sql);
             case SQLSERVER -> runSqlServerExplain(backend, sql);
         };
@@ -2360,10 +2370,6 @@ public final class WarpMcpServer {
      * Must be turned back {@code OFF} before this connection returns to its pool (see
      * {@code BackendConnectionPools}) or every later borrower would silently get plan rows instead
      * of real query results -- the {@code finally} block is load-bearing, not defensive style. */
-    // TODO: this runs the caller's SQL directly on the raw connection -- un-governed by the
-    // shared pipeline (no firewall/QoS/scope check) -- in SQL Server native mode only; the other
-    // three modes go through runSql. Left as-is because SHOWPLAN_ALL needs session-state pairing
-    // JdbcBackendExecutor can't provide; a FirewallStage pre-check on the text would close most of it.
     private AdHocQueryRunner.Result runSqlServerExplain(Connection backend, String sql) throws SQLException {
         try (var setOn = backend.createStatement()) {
             setOn.execute("SET SHOWPLAN_ALL ON");

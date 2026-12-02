@@ -1,7 +1,10 @@
 package com.sayonora.warp.core;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,7 +35,10 @@ public final class SchemaAutoDiscoveryStage implements PipelineStage {
     private static final Pattern SELECT_PREFIX = Pattern.compile("^\\s*select\\b", Pattern.CASE_INSENSITIVE);
 
     private final BackendRegistry backendRegistry;
+    // null in the one-off stage overCatalog builds, whose caller discovered the catalog itself
     private final BackendCatalogCache catalogCache;
+    private final Supplier<Map<String, List<BackendCatalogDiscovery.DiscoveredTable>>> catalog;
+    private final boolean selectOnly;
     private final RouterStage routerStage;
     // Threaded into the throwaway SchemaFederationStage this stage builds per statement (see
     // handle()'s own executeWithMounts call) -- without this, a plain wire-protocol client's
@@ -50,8 +56,17 @@ public final class SchemaAutoDiscoveryStage implements PipelineStage {
     public SchemaAutoDiscoveryStage(BackendRegistry backendRegistry, BackendCatalogCache catalogCache,
             RouterStage routerStage,
             Map<SourceDialect, com.sayonora.warp.core.access.NativeRlsSessionInitializer> nativeRlsInitializers) {
+        this(backendRegistry, catalogCache, catalogCache::byTableNameLowercase, true, routerStage, nativeRlsInitializers);
+    }
+
+    private SchemaAutoDiscoveryStage(BackendRegistry backendRegistry, BackendCatalogCache catalogCache,
+            Supplier<Map<String, List<BackendCatalogDiscovery.DiscoveredTable>>> catalog, boolean selectOnly,
+            RouterStage routerStage,
+            Map<SourceDialect, com.sayonora.warp.core.access.NativeRlsSessionInitializer> nativeRlsInitializers) {
         this.backendRegistry = backendRegistry;
         this.catalogCache = catalogCache;
+        this.catalog = catalog;
+        this.selectOnly = selectOnly;
         this.routerStage = routerStage;
         this.nativeRlsInitializers = nativeRlsInitializers == null ? Map.of() : Map.copyOf(nativeRlsInitializers);
     }
@@ -88,10 +103,40 @@ public final class SchemaAutoDiscoveryStage implements PipelineStage {
                 nativeRlsInitializers);
     }
 
+    /**
+     * {@code stages} with auto-discovery resolving against {@code catalog}, which the caller has just
+     * discovered, for any statement it can resolve (a {@code WITH ... SELECT} too, not only one starting with
+     * {@code SELECT}): MCP's {@code query_federated}. It takes this stage's own place, so a federated statement
+     * first passes what every other statement passes (firewall, access control, capture). A pipeline without
+     * this stage (fewer than two backends at startup) gets it ahead of the router.
+     */
+    public static List<PipelineStage> overCatalog(List<PipelineStage> stages, BackendRegistry backendRegistry,
+            Map<String, List<BackendCatalogDiscovery.DiscoveredTable>> catalog) {
+        List<PipelineStage> result = new ArrayList<>(stages);
+        int own = -1;
+        int router = -1;
+        for (int i = 0; i < result.size(); i++) {
+            if (result.get(i) instanceof SchemaAutoDiscoveryStage) {
+                own = i;
+            } else if (result.get(i) instanceof RouterStage) {
+                router = i;
+            }
+        }
+        PipelineStage stage = new SchemaAutoDiscoveryStage(backendRegistry, null, () -> catalog, false,
+                router < 0 ? new RouterStage() : (RouterStage) result.get(router),
+                RouterStage.nativeRlsInitializersIn(stages));
+        if (own >= 0) {
+            result.set(own, stage);
+        } else {
+            result.add(router < 0 ? result.size() : router, stage);
+        }
+        return result;
+    }
+
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
         String sql = statement.sqlText();
-        if (!SELECT_PREFIX.matcher(sql).find()) {
+        if (selectOnly && !SELECT_PREFIX.matcher(sql).find()) {
             return next.proceed(statement);
         }
         BackendScope scope = statement.backendScope();
@@ -101,13 +146,13 @@ public final class SchemaAutoDiscoveryStage implements PipelineStage {
         if (scope != null && scope.allowedBackends().size() == 1) {
             return next.proceed(statement);
         }
-        Map<String, java.util.List<BackendCatalogDiscovery.DiscoveredTable>> catalog = catalogCache.byTableNameLowercase();
+        Map<String, List<BackendCatalogDiscovery.DiscoveredTable>> tables = catalog.get();
         if (scope != null) {
             // A set-routed connection resolves table names among ITS members only.
-            catalog = new ScopedCatalog(catalog, scope);
+            tables = new ScopedCatalog(tables, scope);
         }
         SchemaAutoDiscovery.Resolution resolution = SchemaAutoDiscovery.resolve(
-                sql, backendRegistry, catalog,
+                sql, backendRegistry, tables,
                 RouterStage.tableShardBackendNames(routerStage.tableShardRules()));
         if (resolution.ambiguous()) {
             throw new SQLException("table \"" + resolution.ambiguousTable() + "\" is ambiguous: "
