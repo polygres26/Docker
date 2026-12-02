@@ -81,14 +81,14 @@ public final class MySqlWireSessionHandler implements Runnable {
     private boolean inTransaction;
     // "SET autocommit = 0" (what mysql-connector-j / pymysql send for autocommit=false): MySQL starts the
     // transaction at the next statement, not at the SET. Tracked as a mode, so an idle autocommit=0 client holds
-    // no backend connection; the connection is borrowed and pinned when the first statement that is not a plain
-    // read runs (see executeQuery) and released at COMMIT/ROLLBACK, after which the mode is still on.
+    // no backend connection; the connection is borrowed and pinned when the first statement that might write
+    // runs (see ensurePhysicalTransaction) and released at COMMIT/ROLLBACK, after which the mode is still on.
     private boolean implicitTransactions;
     // START TRANSACTION / BEGIN: the transaction exists logically (inTransaction) from here, but the backend
-    // connection is only borrowed and pinned by the first statement that is not a plain read (ensurePhysical
+    // connection is only borrowed and pinned by the first statement that might write (ensurePhysical
     // Transaction) -- a driver that begins a transaction right after connecting must not pin a connection while
     // idle. Reads before that first write run in autocommit mode, which is indistinguishable at the backend's
-    // READ COMMITTED level.
+    // READ COMMITTED level. A SELECT calling a function Warp does not know to be read-only might write.
     private boolean pendingBegin;
     // MySQL's LAST_INSERT_ID() is per-session state; with the connection released after every statement it is
     // answered from the generated key of this session's last INSERT instead of from the backend.
@@ -243,8 +243,9 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
         // warp_invalidate reads like a plain SELECT but belongs to the transaction: it takes effect at COMMIT.
         if (!CacheCommands.isInvalidateCall(sql, SourceDialect.MYSQL)
-                && lease.pinReason() == null && !lease.hasSettings() && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.MYSQL, sql)) {
-            return; // nothing to keep on the connection yet
+                && lease.pinReason() == null && !lease.hasSettings()
+                && com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.MYSQL, sql)) {
+            return; // nothing to keep on the connection yet, and nothing a ROLLBACK would have to undo
         }
         beginPhysicalTransaction();
     }

@@ -101,14 +101,26 @@ class MssqlTransactionBatchIntegrationTest {
                     "SET XACT_ABORT ON; BEGIN TRAN; " + insert(t, 6) + "; COMMIT TRAN",
                     "BEGIN TRY BEGIN TRAN " + insert(t, 7) + " COMMIT TRAN END TRY BEGIN CATCH ROLLBACK TRAN END CATCH",
                     "IF @@TRANCOUNT = 0 BEGIN BEGIN TRAN " + insert(t, 8) + " COMMIT END",
-                    "IF @@TRANCOUNT > 0 " + insert(t, 9),
-                    "SET IMPLICIT_TRANSACTIONS ON " + insert(t, 10))) {
+                    "IF @@TRANCOUNT > 0 " + insert(t, 9))) {
                 assertRefused(s, sql);
                 assertEquals(List.of(), committed(t), sql);
             }
             s.executeUpdate(insert(t, 100)); // the session is still in autocommit
             assertEquals(List.of(100), committed(t));
         }
+    }
+
+    @Test
+    void aStatementAfterSwitchingImplicitTransactionsOnRunsInATransaction() throws Exception {
+        String t = table("ms_batch_implicit_switch");
+        try (Connection c = throughWarp(); Statement s = c.createStatement()) {
+            s.execute("SET IMPLICIT_TRANSACTIONS ON " + insert(t, 1));
+            assertEquals(List.of(), committed(t));
+            s.execute("ROLLBACK");
+            s.execute(insert(t, 2)); // the mode is still on
+            s.execute("COMMIT");
+        }
+        assertEquals(List.of(2), committed(t));
     }
 
     @Test
