@@ -9,7 +9,7 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class AccessControlStage implements PipelineStage {
+public final class AccessControlStage implements ExternalCallPolicy {
 
     private static final Logger log = LoggerFactory.getLogger(AccessControlStage.class);
 
@@ -41,15 +41,24 @@ public final class AccessControlStage implements PipelineStage {
         if (currentPolicy.isEmpty()) {
             return next.proceed(statement);
         }
-        Statement result = enforce(statement, currentPolicy);
+        Statement result = enforce(statement, currentPolicy, true);
         return next.proceed(result);
     }
 
     public Statement enforce(Statement statement) throws SQLException {
-        return enforce(statement, policy);
+        return enforce(statement, policy, true);
     }
 
-    private Statement enforce(Statement statement, AccessPolicy policy) throws SQLException {
+    /** Refuses what {@link #enforce} would refuse, and also whatever it could only allow by rewriting. */
+    @Override
+    public void checkExternal(Statement statement) throws SQLException {
+        AccessPolicy currentPolicy = policy;
+        if (!currentPolicy.isEmpty()) {
+            enforce(statement, currentPolicy, false);
+        }
+    }
+
+    private Statement enforce(Statement statement, AccessPolicy policy, boolean rewritable) throws SQLException {
         AccessContext accessContext = statement.accessContext();
         Set<String> referencedTables = SqlTableReferences.extract(statement.sqlText());
 
@@ -70,6 +79,9 @@ public final class AccessControlStage implements PipelineStage {
                         java.util.Map.of("filterColumn", rule.filterColumn()));
                 throw ErrorCatalog.sqlExceptionWithState(
                         "ERR_ACCESS_MISSING_ATTRIBUTE", "42501", rule.requiredAttribute());
+            }
+            if (!rewritable) {
+                throw cannotRewrite(accessContext, "a row filter on column " + rule.filterColumn());
             }
             WhereClauseInjector.Injected injected = WhereClauseInjector.inject(
                     statement.sqlText(), statement.bindParams(), rule.filterColumn(), value);
@@ -92,6 +104,9 @@ public final class AccessControlStage implements PipelineStage {
                     continue;
                 }
                 if (grant.onViolation() == AccessPolicy.OnViolation.MASK) {
+                    if (!rewritable) {
+                        throw cannotRewrite(accessContext, "a mask on column " + column);
+                    }
                     log.info("access-control: masking column \"{}\" for user={} (attribute \"{}\" not satisfied)",
                             column, accessContext.userId(), grant.requiredAttribute());
                     statement = statement.withSqlText(ColumnMasker.mask(statement.sqlText(), column));
@@ -111,6 +126,14 @@ public final class AccessControlStage implements PipelineStage {
         }
 
         return statement;
+    }
+
+    private SQLException cannotRewrite(AccessContext accessContext, String what) {
+        log.warn("access-control: rejecting statement — {} applies to user={} and this statement cannot be rewritten",
+                what, accessContext.userId());
+        audit(com.sayonora.warp.audit.AuditEvent.Type.ACCESS_DENIED, accessContext.userId(),
+                what + " applies to a statement that cannot be rewritten", java.util.Map.of());
+        return ErrorCatalog.sqlExceptionWithState("ERR_ACCESS_CANNOT_REWRITE", "42501", what);
     }
 
     private void audit(com.sayonora.warp.audit.AuditEvent.Type type, String userId, String summary, java.util.Map<String, String> details) {

@@ -26,15 +26,15 @@ import org.junit.jupiter.api.Timeout;
  * IS present) and {@link com.sayonora.warp.orawire.backend.OracleBridgePoolTest}/
  * {@link OracleBridgePlsqlCallIntegrationTest} (Bridge mode).
  *
- * <p>Confirmed live (2026-09-28): {@code isPlSqlBlock} is a purely textual {@code BEGIN}/{@code
- * DECLARE} prefix check, run unconditionally in {@code handleExecute} regardless of backend mode
+ * <p>Confirmed live (2026-09-28): {@code PlSqlBlocks#isBlock} is a purely textual {@code BEGIN}/{@code
+ * DECLARE} check, run unconditionally in {@code handleExecute} regardless of backend mode
  * -- so EVERY PL/SQL-shaped statement (a genuine anonymous block, or the {@code BEGIN
  * proc(:1); END;} shape a JDBC {@code CallableStatement} produces) reaches {@code
  * handlePlSqlExecute}, which immediately throws a clean {@code IllegalStateException} the moment it
  * sees {@code oracleConnection == null} -- there is no dialect-translation pass-through attempt at
  * all for plain Emulate mode (an earlier working theory that PL/SQL might fall through to the
  * generic, non-PL/SQL-aware translator and get forwarded to Postgres as literal text was WRONG --
- * {@code isPlSqlBlock} always intercepts first). The refusal is clean and immediate regardless of
+ * {@code PlSqlBlocks#isBlock} always intercepts first). The refusal is clean and immediate regardless of
  * whether the named procedure exists at all.
  *
  * <p>Real, separate, pre-existing usability bug found while confirming this (NOT fixed here --

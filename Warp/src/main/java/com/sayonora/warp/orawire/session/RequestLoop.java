@@ -4,23 +4,26 @@ import com.sayonora.warp.cluster.CacheCommands;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.ColumnInfo;
 import com.sayonora.warp.core.DialectErrorMessages;
+import com.sayonora.warp.core.ErrorCatalog;
 import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
 import com.sayonora.warp.core.PgOracleSupport;
 import com.sayonora.warp.core.PipelineStage;
+import com.sayonora.warp.core.PolicyDecisionLog;
 import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SavepointStack;
 import com.sayonora.warp.core.ShimBuiltinCatalog;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
 import com.sayonora.warp.core.SqlTokens;
-import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
+import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.UntranslatableQueryException;
 import com.sayonora.warp.orawire.translator.BindVariableRewriter;
 import com.sayonora.warp.xa.XaTransaction;
 import com.sayonora.warp.orawire.translator.DualTableRewriter;
+import com.sayonora.warp.orawire.translator.PlSqlBlocks;
 import com.sayonora.warp.orawire.ttc.BindParam;
 import com.sayonora.warp.orawire.ttc.ColumnMetadata;
 import com.sayonora.warp.orawire.ttc.ExecuteRequest;
@@ -1569,13 +1572,13 @@ public final class RequestLoop {
         // warp_invalidate, in whatever form (a PL/SQL block included), is answered by the pipeline.
         boolean cacheCommand = CacheCommands.isInvalidateCall(request.sqlText, SourceDialect.ORACLE);
 
-        if (!cacheCommand && isPlSqlBlock(request.sqlText)
+        if (!cacheCommand && PlSqlBlocks.isBlock(request.sqlText)
                 && oracleConnection == null
                 && tryHandleShimBuiltinCall(request, w, callNumber)) {
             return;
         }
 
-        if (!cacheCommand && isPlSqlBlock(request.sqlText)) {
+        if (!cacheCommand && PlSqlBlocks.isBlock(request.sqlText)) {
             handlePlSqlExecute(request, w, callNumber);
             return;
         }
@@ -1954,22 +1957,6 @@ public final class RequestLoop {
         return copy;
     }
 
-    /** True for a PL/SQL anonymous block -- {@code BEGIN ... END;} or {@code DECLARE ... END;} --
-     * confirmed live via byte capture that a real JDBC {@code CallableStatement} call (e.g.
-     * {@code {call proc(?, ?, ?)}}) arrives at orawire as ordinary SQL TEXT shaped exactly this
-     * way ({@code "BEGIN proc(:1, :2, :3); END;"}), through the SAME {@code FUNC_EXECUTE} path a
-     * plain statement uses -- no separate wire-level "this is PL/SQL" signal is needed to detect
-     * it, just this text-shape check, same discipline {@code DialectTranslationStage} already uses
-     * to recognize other SQL shapes. */
-    private static boolean isPlSqlBlock(String sqlText) {
-        if (sqlText == null) {
-            return false;
-        }
-        String trimmed = sqlText.stripLeading();
-        return trimmed.regionMatches(true, 0, "BEGIN", 0, 5)
-                || trimmed.regionMatches(true, 0, "DECLARE", 0, 7);
-    }
-
     /**
      * Executes a PL/SQL anonymous block against the real Oracle backend via {@link
      * CallableStatement}, decoding OUT/IN OUT bind directions from Oracle's own data dictionary
@@ -1982,9 +1969,10 @@ public final class RequestLoop {
      *   <li>Requires a real Oracle backend ({@link #oracleConnection} configured, i.e. dual-exec
      *       with Oracle as an authority) -- PL/SQL cannot be translated to run against Postgres,
      *       so this is refused with a clear error rather than silently mistranslated.
-     *   <li>Only a single procedure/function CALL block is supported ({@code
-     *       OracleProcedureCatalog#extractProcedureName}'s own scope) -- a genuine multi-statement
-     *       anonymous block with real PL/SQL logic is refused, not attempted.
+     *   <li>Only a block that is a single call of an unqualified procedure is run ({@link
+     *       PlSqlBlocks#singleCall}). Anything else is refused with ORA-01031: the block goes to Oracle
+     *       as sent, so only a block that holds nothing but that call can be judged by the SQL firewall
+     *       and access control, which see it first ({@code StatementPipeline#checkExternally}).
      *   <li><b>REF CURSOR OUT parameters are refused with a clear error, not attempted:</b> a real
      *       capture shows the cursor's column metadata and already-fetched rows embedded inline in
      *       this same response, interleaved with any scalar OUT values -- a hybrid shape this
@@ -2018,8 +2006,11 @@ public final class RequestLoop {
      * a Shim-less Emulate install keeps today's existing, unchanged clean refusal), and only
      * IN-only calls (no known Shim builtin here has a real OUT parameter yet -- see the catalog's
      * own javadoc). Returns {@code false} (without writing any response) for every case outside
-     * this narrow scope, so the caller falls through to {@code handlePlSqlExecute}'s existing,
-     * unchanged behavior. */
+     * this narrow scope, so the caller falls through to {@code handlePlSqlExecute}'s refusal.
+     *
+     * <p>The block has to be that one call and nothing else, with bind variables for arguments (what is
+     * rewritten is the call alone, so anything more would be silently dropped), and the SQL firewall and
+     * access control must allow it as sent. */
     private boolean tryHandleShimBuiltinCall(ExecuteRequest request, TtcWriter w, int callNumber) throws SQLException {
         PlSqlSingleCall call = PlSqlSingleCall.parse(request.sqlText);
         if (call == null) {
@@ -2035,6 +2026,7 @@ public final class RequestLoop {
         if (request.bindParams.size() != expectedBindCount) {
             return false;
         }
+        reusablePipeline.checkExternally(plSqlStatement(request));
         Connection pg = pgConnection.get();
         if (!PgOracleSupport.isAvailable(pg)) {
             return false;
@@ -2082,13 +2074,16 @@ public final class RequestLoop {
                     "orawire: PL/SQL execution requires a real Oracle backend (dual-exec with "
                             + "Oracle configured) -- it cannot be translated to run against Postgres");
         }
-        String procName = OracleProcedureCatalog.extractProcedureName(request.sqlText);
-        if (procName == null) {
-            throw new UnsupportedOperationException(
-                    "orawire: only a single procedure/function call PL/SQL block is supported "
-                            + "(\"BEGIN proc(:1, :2, ...); END;\"), not a general anonymous block: "
-                            + request.sqlText);
+        PlSqlBlocks.Call call = PlSqlBlocks.singleCall(request.sqlText);
+        if (call == null || call.returnBind() || call.quoted() || call.name().size() != 1 || !call.parenthesized()) {
+            PolicyDecisionLog.get().record("PL/SQL", accessContext.userId(), request.sqlText, "Block",
+                    "Not a single procedure call");
+            throw new SQLException(ErrorCatalog.format("ERR_PLSQL_NOT_A_SINGLE_CALL"), "42501", 1031);
         }
+        String procName = call.name().get(0);
+        Statement statement = plSqlStatement(request);
+        // Before anything is looked up or prepared on the backend for it.
+        reusablePipeline.checkExternally(statement);
 
         Connection oracle = oracleConnection.get();
         List<OracleProcedureCatalog.ArgumentInfo> args = procedureCatalog.resolve(oracle, procName);
@@ -2146,9 +2141,7 @@ public final class RequestLoop {
             // Run here, outside the pipeline's backend, but still shown to the result cache: the procedure
             // may have changed tables it holds.
             reusablePipeline.sessionCache().setKeyScope("oracle");
-            List<Object> inValues = bindParams.stream().map(b -> b.value).toList();
-            reusablePipeline.executeExternally(
-                    Statement.of(SourceDialect.ORACLE, request.sqlText, inValues, accessContext), cs::execute);
+            reusablePipeline.executeExternally(statement, cs::execute);
 
             Object outValue = outArg != null ? cs.getObject(outPosition) : null;
 
@@ -2192,6 +2185,12 @@ public final class RequestLoop {
         }
         return namedInResponse ? statementSignatures.open(StatementSignature.of(request))
                 : statementSignatures.unannouncedId();
+    }
+
+    /** A PL/SQL block as the pipeline's policy and cache stages see it. */
+    private Statement plSqlStatement(ExecuteRequest request) {
+        return Statement.of(SourceDialect.ORACLE, request.sqlText,
+                request.bindParams.stream().map(b -> b.value).toList(), accessContext);
     }
 
     private static boolean wantsCommit(ExecuteRequest request) {
