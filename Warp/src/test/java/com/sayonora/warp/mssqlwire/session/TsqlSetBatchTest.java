@@ -1,10 +1,13 @@
 package com.sayonora.warp.mssqlwire.session;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sayonora.warp.mssqlwire.session.TsqlSetBatch.Kind;
+import com.sayonora.warp.mssqlwire.session.TsqlSetBatch.Limits;
+import com.sayonora.warp.mssqlwire.session.TsqlSetBatch.Shape;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -139,6 +142,123 @@ class TsqlSetBatchTest {
             assertEquals(Kind.DESCRIBE, set.kind(), batch + " -> " + set.refusal());
             assertEquals(wrapped, set.sql(), batch);
         }
+    }
+
+    @Test
+    void rowCountAndFmtOnlyAreReported() {
+        assertEquals(new Limits(10L, null), of("SET ROWCOUNT 10").after());
+        assertEquals(new Limits(0L, null), of("SET ROWCOUNT 5 SET ROWCOUNT 0").after());
+        assertEquals(new Limits(null, true), of("SET FMTONLY ON").after());
+        assertEquals(new Limits(null, true), of("SET FMTONLY ON SELECT a FROM t").after());
+        assertEquals(new Limits(null, false), of("SET FMTONLY ON SELECT a FROM t SET FMTONLY OFF").after());
+        TsqlSetBatch lifted = of("SET NOCOUNT ON; SELECT 1; SET ROWCOUNT 0");
+        assertEquals(Limits.UNCHANGED, lifted.ahead());
+        assertEquals(new Limits(0L, null), lifted.after());
+        for (String unreadable : List.of("SET ROWCOUNT -1", "SET ROWCOUNT 0.5", "SET ROWCOUNT ?")) {
+            assertEquals(-1L, of(unreadable).after().rowCount(), unreadable);
+        }
+        refused("SET ROWCOUNT -1 SELECT 1", "ROWCOUNT");
+    }
+
+    @Test
+    void whatABatchWouldDo() {
+        shape(Shape.NO_STATEMENT, "", ";", "-- note", "USE db", "use [my db];");
+        shape(Shape.QUERY, "SELECT 1", ";select a from t;", "(SELECT 1) UNION (SELECT 2)",
+                "WITH x AS (SELECT 1 AS a) SELECT a FROM x", "SELECT [delete], 'update', copy FROM t -- insert",
+                "SELECT a FROM t GROUP BY GROUPING SETS (a)");
+        shape(Shape.TRANSACTION, "BEGIN TRAN", "ROLLBACK", "SAVE TRAN [a b]", "IF @@TRANCOUNT > 0 COMMIT TRAN",
+                "IF @@TRANCOUNT > 0 ROLLBACK TRAN sp1",
+                "IF @@TRANCOUNT = 0 BEGIN BEGIN TRAN IF @@TRANCOUNT = 2 COMMIT TRAN END SAVE TRAN sp1");
+        shape(Shape.OTHER, "DELETE FROM t", "SELECT * INTO u FROM t", "SELECT 1 DELETE FROM t", "SELECT 1; SELECT 2",
+                "WITH x AS (SELECT 1 AS a) UPDATE t SET a = 1", "BEGIN TRAN DELETE FROM t COMMIT TRAN",
+                "COMMIT TRAN SHUTDOWN", "BEGIN SELECT 1 END", "EXEC p", "sp_who", "CREATE TABLE t (a int)",
+                "USE db DELETE FROM t", "SELECT 'open");
+    }
+
+    private static void shape(Shape expected, String... batches) {
+        for (String batch : batches) {
+            assertEquals(expected, TsqlSetBatch.shapeOf(batch), batch);
+        }
+    }
+
+    private static TsqlSessionSettings.Admission admit(TsqlSessionSettings session, String batch) {
+        return session.admit(of(batch), false, null);
+    }
+
+    private static void turnedAway(TsqlSessionSettings session, String batch, String mentions) {
+        TsqlSetBatch set = admit(session, batch).batch();
+        assertEquals(Kind.REFUSE, set.kind(), batch);
+        assertTrue(set.refusal().contains(mentions), batch + " -> " + set.refusal());
+    }
+
+    @Test
+    void aRowLimitStaysWithTheSession() {
+        TsqlSessionSettings session = new TsqlSessionSettings(() -> true);
+        admit(session, "SET ROWCOUNT 5");
+        assertEquals(5, admit(session, "SELECT 1").rowLimit());
+        assertEquals(5, admit(session, "SET NOCOUNT ON SELECT 1").rowLimit());
+        assertEquals(0, admit(session, "SET ROWCOUNT 0 DELETE FROM t").rowLimit());
+        admit(session, "SET ROWCOUNT 5");
+        turnedAway(session, "DELETE FROM t", "SET ROWCOUNT 5");
+        assertEquals(Kind.NOT_SET, admit(session, "IF @@TRANCOUNT > 0 COMMIT TRAN").batch().kind());
+        // a procedure call looks like a query by the time Warp has built its SQL
+        assertEquals(Kind.REFUSE, session.admit(of("SELECT * FROM wipe(?)"), true, "wipe").batch().kind());
+        assertEquals(5, session.admit(of("SELECT * FROM sp_columns(?)"), true, "sp_columns").rowLimit());
+        // dynamic SQL takes what it sets with it, and a refused batch sets nothing
+        session.admit(of("SET ROWCOUNT 0"), true, null);
+        turnedAway(session, "SET NOCOUNT ON; DELETE FROM t; SET ROWCOUNT 0", "ROWCOUNT");
+        assertEquals(5, admit(session, "SELECT 1").rowLimit());
+        assertEquals(5, admit(session, "SET NOCOUNT ON; SELECT 1; SET ROWCOUNT 0").rowLimit());
+        assertFalse(session.inEffect());
+        turnedAway(session, "SET ROWCOUNT -1", "whole number");
+        assertFalse(session.inEffect());
+        admit(session, "SET ROWCOUNT 5");
+        session.reset();
+        assertEquals(Kind.NOT_SET, admit(session, "DELETE FROM t").batch().kind());
+        assertEquals(List.of(1, 2), TsqlSessionSettings.firstRows(List.of(1, 2, 3), 2));
+        assertEquals(List.of(1, 2, 3), TsqlSessionSettings.firstRows(List.of(1, 2, 3), 0));
+    }
+
+    @Test
+    void aRunOfTransactionStatementsAndSettingsIsNotHeldBackByARowLimit() {
+        TsqlSessionSettings session = new TsqlSessionSettings(() -> true);
+        admit(session, "SET ROWCOUNT 5");
+        assertEquals(Kind.SEQUENCE, admit(session, "SET NOCOUNT ON; BEGIN TRAN; COMMIT TRAN").batch().kind());
+        assertEquals(Kind.REFUSE, admit(session, "SET FMTONLY ON BEGIN TRAN").batch().kind());
+        // inside such a run Warp only acknowledges options, so a new row limit there is refused, not lost
+        refused("SET NOCOUNT ON; BEGIN TRAN; SET ROWCOUNT 3; COMMIT TRAN", "ROWCOUNT");
+        assertEquals(TsqlTransactionBatch.Kind.MIXED,
+                TsqlTransactionBatch.analyze("BEGIN TRAN; SET ROWCOUNT 3; COMMIT TRAN").kind());
+    }
+
+    @Test
+    void fmtOnlyStaysWithTheSessionUntilSwitchedOff() {
+        TsqlSessionSettings session = new TsqlSessionSettings(() -> true);
+        admit(session, "SET FMTONLY ON");
+        TsqlSetBatch described = admit(session, ";SELECT a FROM t;").batch();
+        assertEquals(Kind.DESCRIBE, described.kind());
+        assertEquals("SELECT * FROM (SELECT a FROM t\n) AS warp_fmtonly_probe WHERE 1 = 0", described.sql());
+        TsqlSetBatch bound = admit(session, "SET CONTEXT_INFO ?; SELECT ?").batch();
+        assertEquals(List.of("b"), bound.remainingBinds(List.of("a", "b")));
+        assertEquals(Kind.DESCRIBE, bound.kind());
+        assertEquals(Kind.NOT_SET, admit(session, "USE db").batch().kind());
+        for (String batch : List.of("DELETE FROM t", "BEGIN TRAN", "SET NOCOUNT ON; INSERT INTO t VALUES (1)",
+                "set implicit_transactions off IF @@TRANCOUNT > 0 COMMIT TRAN")) {
+            turnedAway(session, batch, "FMTONLY");
+        }
+        assertEquals(Kind.RUN, admit(session, "SET FMTONLY OFF DELETE FROM t").batch().kind());
+        assertFalse(session.inEffect());
+    }
+
+    @Test
+    void aBackendThatMayRunADescribedQueryOnlyGetsOnesThatCannotWrite() {
+        TsqlSessionSettings session = new TsqlSessionSettings(() -> false);
+        turnedAway(session, "SET FMTONLY ON SELECT bump(1) AS n", "function");
+        assertFalse(session.inEffect(), "nothing of a refused batch takes effect");
+        assertEquals(Kind.DESCRIBE, admit(session, "SET FMTONLY ON SELECT a FROM t").batch().kind());
+        assertEquals(Kind.DESCRIBE, admit(session, "SELECT TOP (5) count(*) FROM t WHERE a = ?").batch().kind());
+        turnedAway(session, "SELECT dbo.bump(1) AS n", "function");
+        assertEquals(Kind.DESCRIBE, session.admit(of("SELECT * FROM sp_columns(?)"), true, "sp_columns").batch().kind());
     }
 
     @Test

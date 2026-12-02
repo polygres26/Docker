@@ -264,6 +264,9 @@ record TsqlTransactionBatch(Kind kind, String name, boolean onlyInTransaction, L
         if (matches(t, i, "STATISTICS")) {
             i++;
         }
+        if (matches(t, i, "ROWCOUNT") && !matches(t, i + 1, "0")) {
+            return -1; // a row limit cannot be applied from here
+        }
         boolean implicit = false;
         boolean notRunning = false;
         int names = 0;
