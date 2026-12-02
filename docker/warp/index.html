@@ -141,7 +141,7 @@
         <li><span class="uc-body"><span class="uc-title">Connection pooling for Postgres, Oracle, MySQL, or SQL Server</span><span class="uc-desc">Every backend — whichever of the four it is — is fronted by a bounded connection pool: thousands of client connections into Warp can share a small, fixed-size pool of real backend connections, the number configured independently of client concurrency, the same problem PgBouncer solves for Postgres specifically. Built into the same gateway that's already translating and firewalling the traffic, and the one thing native-backend mode (see below) keeps even though it bypasses everything else in the pipeline.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Horizontal sharding, by real bound values</span><span class="uc-desc">Route by schema, predicate, or a real bound parameter value — decoded from each protocol's own wire format across Postgres, Oracle, SQL Server, and MySQL, not just SQL text — with genuine cross-shard merge (not concatenation) for aggregates, sorted/paginated hits, and DynamoDB/MongoDB/SQS/OpenSearch sharding alongside SQL. See "Sharding" below.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Distributed transactions (XA)</span><span class="uc-desc">Coordinate a transaction across multiple backend databases from a client that only knows how to talk to one, for the cases a single-database commit isn't enough.</span></span></li>
-        <li><span class="uc-body"><span class="uc-title">Query result caching (Mach)</span><span class="uc-desc">Warp's embedded distributed cache, opt-in per table, serves repeat exact-key reads without a round trip to Postgres. Invalidation is automatic and table-level — any write against a cached table (whether it binds parameters or sends literal values, the invalidation match works either way) evicts every cached entry for that table — no application-side caching code to write or invalidate.</span></span></li>
+        <li><span class="uc-body"><span class="uc-title">Query result caching (Mach)</span><span class="uc-desc">Warp's embedded cache, opt-in per table, serves repeat reads without a round trip to Postgres. Any write made through Warp — INSERT, UPDATE, DELETE, MERGE, DDL — evicts every cached entry that names the table, inside a transaction only once it commits (a rolled-back INSERT, UPDATE or DELETE evicts nothing). A stored-procedure call evicts everything, unless a <code>/* warp:invalidate(orders) */</code> comment on the call or <code>WARP_CACHE_PROCEDURE_TABLES</code> says what it writes. For changes Warp cannot see, such as a trigger or a function that writes inside a SELECT, call <code>warp_invalidate('orders')</code> in your transaction and it takes effect at your COMMIT. Entries are never shared between users, and a transaction's own uncommitted rows are never cached. Locking reads (<code>FOR UPDATE</code>) and queries calling <code>nextval</code>, <code>random</code> and similar are never cached. Writes made directly on the database, bypassing Warp, are not seen yet and age out at the TTL (30 seconds by default). No application-side caching code to write.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Pre-aggregated rollups for analytics queries</span><span class="uc-desc">Define a GROUP BY/aggregate summary once — Warp keeps a real materialized table fresh on a schedule and rewrites matching client queries to read from it automatically, via a real SQL query planner, not a hand-maintained second copy your application has to know about.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Time-series writes without running InfluxDB</span><span class="uc-desc">A real line-protocol <code>/write</code> endpoint and a bounded InfluxQL <code>/query</code> (WHERE, GROUP BY time(), mean/sum/count/min/max) land on Postgres — a real TimescaleDB hypertable when the backend has the extension, a plain indexed table otherwise. See "InfluxDB" below.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Property-graph queries without running Neo4j</span><span class="uc-desc">Real Bolt+Cypher — <code>CREATE</code>, <code>MATCH ... WHERE ... RETURN</code>, bounded variable-length paths — against a real Postgres nodes/edges schema, spoken to the official <code>neo4j</code> driver over the real Bolt wire protocol. See "GraphDB" below.</span></span></li>
@@ -169,11 +169,15 @@
       <h3 class="subhead" id="cache-vs-round-trip">Mach: Warp's built-in distributed cache<a class="permalink" href="#cache-vs-round-trip" aria-label="Link to this section">#</a></h3>
       <p class="statTeaser">Up to <b>9.3× faster</b> repeat reads — built-in distributed caching reduces Postgres round trips across every protocol Warp speaks.</p>
       <p class="rttNote">
-        Mach is a distributed cache built into Warp itself — no separate service to run or
-        operate. Turn it on for a table, and a repeated read through <i>any</i> protocol Warp
-        speaks is served from cache instead of hitting Postgres again. Any write to that table
-        invalidates its cached entries automatically, so there's no application-side caching code
-        to write or keep in sync.
+        Mach is a cache built into Warp itself — no separate service to run or operate. Turn it
+        on for a table, and a repeated read through any of Warp's SQL protocols is served from
+        cache instead of hitting the database again. Any write made through Warp invalidates the
+        cached entries that name that table — inside a transaction, when it commits — so there's
+        no application-side caching code to write or keep in sync. For changes Warp cannot read,
+        such as a trigger, call <code>warp_invalidate('orders')</code> before your commit; for
+        stored procedures, a comment on the call or a procedure-to-table map says what to drop.
+        A write made directly on the database, bypassing Warp, is not seen yet; those entries age
+        out at the TTL.
       </p>
       <details class="methodDetails">
         <summary>See benchmark methodology and full numbers →</summary>
@@ -1184,14 +1188,25 @@ aws sqs receive-message \                          # SQS wire
         <a href="/warp/#security">Security</a> for the full scope.
       </p>
 
-      <h3 class="subhead" id="distributed-cache">Cache once. Access across protocols.<a class="permalink" href="#distributed-cache" aria-label="Link to this section">#</a></h3>
+      <h3 class="subhead" id="distributed-cache">Cache once. Invalidated at commit.<a class="permalink" href="#distributed-cache" aria-label="Link to this section">#</a></h3>
       <p class="rttNote">
-        A result cached through one Warp protocol can be served through another — across
-        Warp instances — without another Postgres round trip. <b>One distributed cache,
-        not a per-protocol silo.</b> Confirmed live: a row read via a Postgres client, then asked
-        for again through a MySQL client, comes back as a cache hit — zero Postgres round trips
-        on the second read.
+        A row that DynamoDB's <code>GetItem</code> cached is served to a SQL <code>SELECT</code> by the
+        same key without another Postgres round trip, and a SQL <code>UPDATE</code> or
+        <code>DELETE</code> of that row evicts it for both. Ordinary query results are kept apart per
+        protocol and per user by default, because an Oracle-, MySQL- or SQL Server-emulating session
+        can mean something different by the same text; set
+        <code>WARP_CACHE_SHARE_ACROSS_PROTOCOLS=true</code> to share them when your queries are plain
+        SQL. Across Warp instances the cache is shared when clustering is enabled.
       </p>
+      <p class="rttNote">
+        Changes Warp cannot read, such as what a trigger writes, can be tied to your own commit
+        from the Postgres, MySQL, SQL Server and Oracle protocols:
+      </p>
+      <div class="termWindow">
+        <pre class="termBody">UPDATE orders SET state = 'paid' WHERE id = 7;  -- a trigger updates order_totals
+SELECT warp_invalidate('order_totals');
+COMMIT;  -- order_totals leaves the cache now (a ROLLBACK keeps it)</pre>
+      </div>
       <figure>
         <div class="cacheFlow">
           <div class="cacheFlowRow">
@@ -1205,7 +1220,7 @@ aws sqs receive-message \                          # SQS wire
           <span class="cachePg">PostgreSQL — system of record</span>
         </div>
       </figure>
-      <p class="pillarStrip">Cross-Protocol · Distributed · Automatically Invalidated · No Application Cache Code</p>
+      <p class="pillarStrip">DynamoDB↔SQL Row Sharing · Clusterable · Invalidated At Commit · No Application Cache Code</p>
       <p class="rttNote"><a href="/mach/">Explore Mach — live terminal walkthroughs, DynamoDB/MongoDB point-lookup sharing, JOINs across wire protocols →</a></p>
 
       <details class="exploreMore">

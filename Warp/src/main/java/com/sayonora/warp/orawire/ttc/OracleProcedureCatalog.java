@@ -46,7 +46,7 @@ public final class OracleProcedureCatalog {
     }
 
     private static final Pattern PROC_CALL_PATTERN = Pattern.compile(
-            "^\\s*BEGIN\\s+([A-Za-z0-9_$]+)\\s*\\(", Pattern.CASE_INSENSITIVE);
+            "^\\s*BEGIN\\s(?:\\s|/\\*.*?\\*/)*([A-Za-z0-9_$]+)\\s*\\(", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     // Session-scoped: cheap to recompute per connection, and a schema's procedure signatures
     // don't change mid-session for any real client -- avoids one dictionary round trip per call

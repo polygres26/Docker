@@ -107,6 +107,43 @@ public final class RowCache {
         log.debug("row cache invalidated {} key(s) on {}", cacheKeys.size(), physicalTable);
     }
 
+    /**
+     * Removes every cached row of one physical table: for a write that cannot name the single row it
+     * changed (an UPDATE by some other column, an INSERT ... SELECT, a TRUNCATE). A scan, because the
+     * cache is keyed by row; that is acceptable here since writes to a row-cached table that are not
+     * exact-key point writes are rare (dynamowire and mongowire issue exact-key writes themselves).
+     * The table prefix is compared case-insensitively: mongowire populates with the case it was given,
+     * the SQL side with lower case.
+     */
+    public void invalidateTable(String physicalTable) {
+        String prefix = physicalTable + "|";
+        java.util.Set<String> doomed = new java.util.HashSet<>();
+        try (var cursor = cache.query(new org.apache.ignite.cache.query.ScanQuery<String, String>(new TablePrefixFilter(prefix)))) {
+            for (var entry : cursor) {
+                doomed.add(entry.getKey());
+            }
+        }
+        if (!doomed.isEmpty()) {
+            cache.removeAll(doomed);
+            INVALIDATED_KEYS.add(doomed.size());
+        }
+        log.debug("row cache invalidated {} row(s) of table {}", doomed.size(), physicalTable);
+    }
+
+    private static final class TablePrefixFilter implements org.apache.ignite.lang.IgniteBiPredicate<String, String> {
+        private static final long serialVersionUID = 1L;
+        private final String prefix;
+
+        TablePrefixFilter(String prefix) {
+            this.prefix = prefix;
+        }
+
+        @Override
+        public boolean apply(String key, String value) {
+            return key.regionMatches(true, 0, prefix, 0, prefix.length());
+        }
+    }
+
     /** As {@link CacheStage#clearAll} -- the full clear a LISTEN (re)connect has to fall back
      * to, since a notify dropped while disconnected can't be replayed. */
     public void clearAll(String reason) {

@@ -1,8 +1,10 @@
 package com.sayonora.warp.cluster;
 
+import com.sayonora.warp.core.CacheDirective;
 import com.sayonora.warp.core.ExecutionResult;
+import com.sayonora.warp.core.ExternalCallAware;
 import com.sayonora.warp.core.PipelineChain;
-import com.sayonora.warp.core.PipelineStage;
+import com.sayonora.warp.core.SessionCacheContext;
 import com.sayonora.warp.core.Statement;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -12,11 +14,14 @@ import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.io.Serializable;
@@ -26,20 +31,21 @@ import org.apache.ignite.IgniteCache;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class CacheStage implements PipelineStage {
+public final class CacheStage implements ExternalCallAware {
 
     private static final Logger log = LoggerFactory.getLogger(CacheStage.class);
 
-    private static final Pattern SELECT_PREFIX = Pattern.compile("^\\s*select\\b", Pattern.CASE_INSENSITIVE);
-    
+    // The table a write statement names, with the optional quotes real drivers and ORMs put around it.
+    // Used to recognise writes to a row-cached table (dynamowire/mongowire shapes) and for labels; which
+    // cached tables a statement affects is decided by mention (see mentionedTables), not by this.
     private static final Pattern WRITE_TARGET = Pattern.compile(
-            "^\\s*(?:insert\\s+into|update|delete\\s+from|create\\s+table|alter\\s+table|drop\\s+table|truncate\\s+table)\\s+"
-                    + "([A-Za-z_][\\w$]*(?:\\.[A-Za-z_][\\w$]*)?)",
+            "^\\s*(?:insert\\s+(?:ignore\\s+)?into|update(?:\\s+only)?|delete\\s+from|merge\\s+into|replace\\s+into"
+                    + "|upsert\\s+into|create\\s+table(?:\\s+if\\s+not\\s+exists)?|alter\\s+table(?:\\s+only)?"
+                    + "|drop\\s+table(?:\\s+if\\s+exists)?|truncate(?:\\s+table)?)\\s+"
+                    + "\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern IS_WRITE_OR_DDL = Pattern.compile(
-            "^\\s*(insert|update|delete|create|alter|drop|truncate)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern FROM_TARGET = Pattern.compile(
-            "\\bfrom\\s+([A-Za-z_][\\w$]*(?:\\.[A-Za-z_][\\w$]*)?)", Pattern.CASE_INSENSITIVE);
+            "\\bfrom\\s+\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?", Pattern.CASE_INSENSITIVE);
 
     // Deliberately narrow, deliberately regex-based (same style as everything else in this
     // class): a single-table, primary-key-EQUALITY SELECT against a dynamowire-backed table's
@@ -121,11 +127,20 @@ public final class CacheStage implements PipelineStage {
             "(?:[A-Za-z_][\\w$]*\\.)?([A-Za-z_][\\w$]*)\\s*=\\s*\\?");
 
     private final WarpCluster cluster;
+    private final CacheGenerations generations;
 
-    private volatile List<Pattern> cachePatterns;
+    // The tables a SELECT must mention to be cached at all (WARP_CACHE_TABLES, as written), each with the
+    // bare name its entries are indexed and invalidated under.
+    private volatile List<TablePattern> readPatterns = List.of();
+    // Every table whose cached data a write could make stale: the configured ones plus every table with a
+    // discovered primary key. A statement "mentions" a table when its name appears in the text.
+    private volatile List<TablePattern> mentionPatterns = List.of();
     private volatile List<String> cacheTableNames = List.of();
     private volatile long ttlMillis;
-    
+
+    private record TablePattern(String bare, Pattern pattern) {
+    }
+
     // Deliberately byte[], not a typed IgniteCache<String, ExecutionResult> -- tried that (to
     // skip the manual serialize/deserialize below and let Ignite's own marshaller handle it) in
     // pursuit of a sub-0.3ms cache-hit target, and it crashed real requests: Ignite's reflective
@@ -135,7 +150,10 @@ public final class CacheStage implements PipelineStage {
     // registration -- not attempted here given the correctness risk of hand-rolling encoding for
     // arbitrary JDBC row values (Object cells can be nearly any JDBC type) under time pressure.
     private volatile IgniteCache<String, byte[]> resultCache;
-    
+
+    // Housekeeping only: which result-cache keys exist per table, so an invalidation can free them at
+    // once instead of leaving them to expire. Correctness does NOT depend on it -- the generation token in
+    // every key (see CacheGenerations) is what makes an invalidated entry unreachable.
     private volatile IgniteCache<String, java.util.Set<String>> keysByTable;
 
     // Set post-construction by Main -- the shared com.sayonora.warp.core.SqlMetricsCollector
@@ -156,19 +174,51 @@ public final class CacheStage implements PipelineStage {
 
     // The generic (any-backend, any-table, any-PK-column-name) point-lookup/point-write cache --
     // see PrimaryKeyCatalog's own javadoc for scope and the "first backend wins" simplification.
-    // A byte[] ExecutionResult cache, not RowCache's single-string-value model, because a real SQL
-    // row can have any number of columns of any JDBC type -- reuses this class's own
-    // serialize/deserialize helpers, the exact ones resultCache already uses. Empty map (the
-    // default, and what every deployment gets until PrimaryKeyCatalog.discover finds something)
-    // means the generic fast path is a no-op everywhere -- existing behavior is completely
-    // unaffected until an operator's tables actually have a discoverable real PK.
+    // One entry per ROW (backend + table + primary-key values + the table's generation token), holding
+    // every variant of the SELECT that was asked for it (different column lists, different users): a
+    // point write has to remove them all, and it knows only the row, not who read it or how.
     private volatile Map<String, List<String>> primaryKeysByTable = Map.of();
-    private volatile IgniteCache<String, byte[]> pkRowCache;
+    private volatile IgniteCache<String, HashMap<String, byte[]>> pkRowCache;
+
+    // Off by default: two users with different GRANTs, row-level security or masking must not be
+    // handed each other's cached rows, and Warp cannot see what the backend would have allowed.
+    // Turn on only when every user is known to see the same data.
+    private volatile boolean shareAcrossUsers;
+    // Off by default: an Oracle-, MySQL- or SQL Server-emulating session runs with the backend's emulation layer
+    // switched on, so identical text can mean something different there than for a plain Postgres client.
+    // Turn on when the queries are plain SQL, to let one protocol fill the cache for another.
+    private volatile boolean shareAcrossProtocols;
+    // Off by default: a transaction can see data nobody else may (its own uncommitted writes), and under
+    // REPEATABLE READ its snapshot is older than the cache. When on, a read inside a transaction may be
+    // ANSWERED from the cache (never stored), unless it touches a table this session has written.
+    private volatile boolean readsInTransactions;
+
+    // What stored procedures and functions write, as the operator declared it (WARP_CACHE_PROCEDURE_TABLES).
+    private volatile ProcedureTables procedureTables = ProcedureTables.parse(null);
 
     private final CacheStats stats = new CacheStats();
 
     public CacheStats stats() {
         return stats;
+    }
+
+    /** See {@link #shareAcrossUsers}. {@code WARP_CACHE_SHARE_ACROSS_USERS}. */
+    public void setShareAcrossUsers(boolean shareAcrossUsers) {
+        this.shareAcrossUsers = shareAcrossUsers;
+    }
+
+    /** See {@link #shareAcrossProtocols}. {@code WARP_CACHE_SHARE_ACROSS_PROTOCOLS}. */
+    public void setShareAcrossProtocols(boolean shareAcrossProtocols) {
+        this.shareAcrossProtocols = shareAcrossProtocols;
+    }
+
+    /** See {@link #readsInTransactions}. {@code WARP_CACHE_READS_IN_TRANSACTIONS}. */
+    public void setReadsInTransactions(boolean readsInTransactions) {
+        this.readsInTransactions = readsInTransactions;
+    }
+
+    public void setProcedureTables(ProcedureTables procedureTables) {
+        this.procedureTables = procedureTables;
     }
 
     /** Live shape of the cache tiers for the admin API. Entry counts are cluster-wide primary entries. */
@@ -197,12 +247,13 @@ public final class CacheStage implements PipelineStage {
 
     public CacheStage(WarpCluster cluster, List<String> cacheTablePatterns, long ttlMillis) {
         this.cluster = cluster;
-        this.cachePatterns = compilePatterns(cacheTablePatterns);
+        this.generations = new CacheGenerations(cluster);
         this.cacheTableNames = cacheTablePatterns.stream().map(String::trim).toList();
         this.ttlMillis = ttlMillis;
         this.resultCache = cluster.getOrCreateCache(cacheName(ttlMillis), ttlMillis);
         this.keysByTable = cluster.getOrCreateCache("warp-query-cache-index", 0);
-        this.pkRowCache = cluster.getOrCreateCache("warp-generic-pk-cache-ttl" + ttlMillis, ttlMillis);
+        this.pkRowCache = cluster.getOrCreateCache(pkCacheName(ttlMillis), ttlMillis);
+        rebuildPatterns();
     }
 
     /** Called once from {@code Main} after {@link PrimaryKeyCatalog#discover} runs (needs
@@ -211,16 +262,38 @@ public final class CacheStage implements PipelineStage {
      * doesn't apply to it -- existing table-level caching/invalidation is unaffected either way. */
     public void setPrimaryKeyCatalog(Map<String, List<String>> primaryKeysByTable) {
         this.primaryKeysByTable = primaryKeysByTable == null ? Map.of() : Map.copyOf(primaryKeysByTable);
+        rebuildPatterns();
     }
 
-    private static List<Pattern> compilePatterns(List<String> cacheTablePatterns) {
-        return cacheTablePatterns.stream()
-                .map(name -> Pattern.compile("\\b" + Pattern.quote(name.trim()) + "\\b", Pattern.CASE_INSENSITIVE))
-                .toList();
+    private void rebuildPatterns() {
+        List<TablePattern> read = new ArrayList<>();
+        Set<String> bare = new LinkedHashSet<>();
+        for (String name : cacheTableNames) {
+            String trimmed = name.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String b = bareTableName(normalizeTable(trimmed));
+            read.add(new TablePattern(b, Pattern.compile("\\b" + Pattern.quote(trimmed) + "\\b", Pattern.CASE_INSENSITIVE)));
+            bare.add(b);
+        }
+        bare.addAll(primaryKeysByTable.keySet());
+        List<TablePattern> mention = new ArrayList<>();
+        for (String b : bare) {
+            mention.add(new TablePattern(b, Pattern.compile("\\b" + Pattern.quote(b) + "\\b", Pattern.CASE_INSENSITIVE)));
+        }
+        this.readPatterns = List.copyOf(read);
+        this.mentionPatterns = List.copyOf(mention);
     }
 
     private static String cacheName(long ttlMillis) {
         return "warp-query-cache-ttl" + ttlMillis;
+    }
+
+    // Not the name the earlier byte[]-per-key version used: a node on the old code in the same cluster
+    // would otherwise read these entries as the wrong type.
+    private static String pkCacheName(long ttlMillis) {
+        return "warp-generic-pk-rows-ttl" + ttlMillis;
     }
 
     public static CacheStage fromConfig(WarpCluster cluster, String cacheTablesSpec, String ttlMillisSpec) {
@@ -255,11 +328,11 @@ public final class CacheStage implements PipelineStage {
             }
         }
         long newTtl = ttlMillisSpec == null || ttlMillisSpec.isBlank() ? 30_000 : Long.parseLong(ttlMillisSpec);
-        this.cachePatterns = compilePatterns(tables);
         this.cacheTableNames = tables.stream().map(String::trim).toList();
+        rebuildPatterns();
         if (newTtl != this.ttlMillis) {
             this.resultCache = cluster.getOrCreateCache(cacheName(newTtl), newTtl);
-            this.pkRowCache = cluster.getOrCreateCache("warp-generic-pk-cache-ttl" + newTtl, newTtl);
+            this.pkRowCache = cluster.getOrCreateCache(pkCacheName(newTtl), newTtl);
             this.ttlMillis = newTtl;
             log.info("cache: TTL changed to {}ms, now serving from a fresh (empty) cache instance", newTtl);
         }
@@ -267,46 +340,79 @@ public final class CacheStage implements PipelineStage {
 
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
+        CacheSql.Analysis analysis = CacheSql.analyze(statement.sqlText(), statement.sourceDialect());
+        Writes writes = writesOf(statement, analysis.kind());
+        if (writes != null) {
+            return handleWrite(statement, next, writes);
+        }
+        return analysis.kind() == CacheSql.Kind.READ
+                ? handleRead(statement, next, analysis.cacheable())
+                : next.proceed(statement);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // reads
+    // ------------------------------------------------------------------------------------------
+
+    private ExecutionResult handleRead(Statement statement, PipelineChain next, boolean cacheable) throws SQLException {
         String sql = statement.sqlText();
-        if (SELECT_PREFIX.matcher(sql).find()) {
-            // The two single-row caches are keyed by physical table name alone (no backend), so a
-            // connection routed to one backend/set (backendScope != null) must never read or fill
-            // them: a same-named table on another backend would answer with the wrong backend's row.
-            // The result cache below keys on the routed backend and stays on.
-            if (statement.backendScope() == null) {
-                ExecutionResult rowResult = tryRowCacheLookup(statement, next);
-                if (rowResult != null) {
-                    return rowResult;
-                }
-                ExecutionResult genericPkResult = tryGenericPkLookup(statement, next);
-                if (genericPkResult != null) {
-                    return genericPkResult;
-                }
-            }
-            if (matchesAnyPattern(sql)) {
-                return handleCacheableSelect(statement, next);
-            }
-            // Reached only when NONE of the three cache tiers even attempted this SELECT -- until
-            // this counter existed, this was a completely silent fallthrough with no record at all
-            // of why. See CacheStats.BYPASS_* for the two real, distinguishable reasons: no tables
-            // configured at all (an empty WARP_CACHE_TABLES, or CacheStage never constructed --
-            // this branch only runs when it was), versus tables ARE configured but this statement's
-            // own table isn't one of them.
-            stats.bypass(cacheTableNames.isEmpty() ? CacheStats.BYPASS_NOT_CONFIGURED : CacheStats.BYPASS_TABLE_NOT_CACHED,
-                    extractFromTarget(sql));
+        if (!cacheable) {
+            // A locking read, SELECT INTO, a volatile function, more than one statement: never stored, never served.
+            stats.bypass(CacheStats.BYPASS_NOT_CACHEABLE, extractFromTarget(sql));
+            return next.proceed(statement);
         }
-        if (IS_WRITE_OR_DDL.matcher(sql).find()) {
-            ExecutionResult result = next.proceed(statement);
-            invalidate(sql);
-            invalidateRowCacheForPointWrite(statement);
-            invalidateGenericPkForPointWrite(statement);
-            return result;
+        SessionCacheContext session = statement.sessionCache();
+        boolean lookupOnly = false;
+        if (session != null) {
+            if (session.hasPendingWrites() && session.pendingTouches(tablesOfRead(sql))) {
+                // This session has changed one of these tables and not committed: it has to see that,
+                // and nobody else may be handed it.
+                stats.bypass(CacheStats.BYPASS_PENDING_WRITE, extractFromTarget(sql));
+                return next.proceed(statement);
+            }
+            if (session.inTransaction()) {
+                if (!readsInTransactions) {
+                    stats.bypass(CacheStats.BYPASS_IN_TRANSACTION, extractFromTarget(sql));
+                    return next.proceed(statement);
+                }
+                lookupOnly = true;
+            }
         }
+        // The two single-row caches are keyed by physical table name alone (no backend), so a
+        // connection routed to one backend/set (backendScope != null) must never read or fill
+        // them: a same-named table on another backend would answer with the wrong backend's row.
+        // The result cache below keys on the routed backend and stays on.
+        if (statement.backendScope() == null) {
+            ExecutionResult rowResult = tryRowCacheLookup(statement, next, lookupOnly);
+            if (rowResult != null) {
+                return rowResult;
+            }
+            ExecutionResult genericPkResult = tryGenericPkLookup(statement, next, lookupOnly);
+            if (genericPkResult != null) {
+                return genericPkResult;
+            }
+        }
+        List<String> indexed = matchedCacheTables(sql);
+        if (!indexed.isEmpty()) {
+            return handleCacheableSelect(statement, next, indexed, lookupOnly);
+        }
+        // Reached only when NONE of the three cache tiers even attempted this SELECT -- until
+        // this counter existed, this was a completely silent fallthrough with no record at all
+        // of why. See CacheStats.BYPASS_* for the two real, distinguishable reasons: no tables
+        // configured at all (an empty WARP_CACHE_TABLES, or CacheStage never constructed --
+        // this branch only runs when it was), versus tables ARE configured but this statement's
+        // own table isn't one of them.
+        stats.bypass(cacheTableNames.isEmpty() ? CacheStats.BYPASS_NOT_CONFIGURED : CacheStats.BYPASS_TABLE_NOT_CACHED,
+                extractFromTarget(sql));
         return next.proceed(statement);
     }
 
-    private ExecutionResult handleCacheableSelect(Statement statement, PipelineChain next) throws SQLException {
-        String key = cacheKey(statement);
+    private ExecutionResult handleCacheableSelect(Statement statement, PipelineChain next, List<String> indexed,
+            boolean lookupOnly) throws SQLException {
+        // The generation tokens are read BEFORE the backend is asked, and the entry is stored under the
+        // key they produced. A write that commits (and bumps a token) while this read is in flight
+        // therefore makes this entry unreachable instead of leaving a stale one for the TTL.
+        String key = cacheKey(statement, generations.resultKey(indexed), shareAcrossUsers, shareAcrossProtocols);
         long start = System.nanoTime();
         byte[] cachedBytes = resultCache.get(key);
         if (cachedBytes != null) {
@@ -321,6 +427,9 @@ public final class CacheStage implements PipelineStage {
         }
         stats.miss(CacheStats.TIER_RESULT, extractFromTarget(statement.sqlText()));
         ExecutionResult result = next.proceed(statement);
+        if (lookupOnly) {
+            return result;
+        }
         byte[] serialized = serialize(result);
         // Synchronous, deliberately -- an earlier version of this fix made this putAsync
         // (fire-and-forget), reasoning the client already has its answer and doesn't need to wait
@@ -334,8 +443,72 @@ public final class CacheStage implements PipelineStage {
         // session originally measured were dominated by one-time JVM/Ignite classloading and JIT
         // warm-up on a table's first-ever access, not a fixable per-request cost).
         resultCache.put(key, serialized);
-        recordKeyForTable(key, statement.sqlText());
+        for (String table : indexed) {
+            keysByTable.invoke(table, new AddKeyEntryProcessor(key));
+        }
         return result;
+    }
+
+    /**
+     * Everything that decides whether two statements may share a result: who is asking (unless sharing
+     * across users is on), what they may see (roles, attributes), which backend answers, the dialect
+     * they were written in, the SQL, the typed bind values, and the generation tokens of the tables read.
+     */
+    static String cacheKey(Statement statement, String generationKey, boolean shareAcrossUsers,
+            boolean shareAcrossProtocols) {
+        StringBuilder sb = new StringBuilder(statement.sqlText().length() + 96);
+        sb.append("v2|").append(generationKey).append('|')
+                .append(statement.tenantId()).append('|')
+                .append(statement.targetBackend()).append('|')
+                .append(backendIdentity(statement)).append('|')
+                .append(shareAcrossProtocols ? "*" : statement.sourceDialect()).append('|')
+                .append(statement.sqlText()).append('|')
+                .append(bindsKey(statement.bindParams()));
+        var access = statement.accessContext();
+        if (!access.isAnonymous()) {
+            // A sorted copy: Map.copyOf/Set.copyOf iterate in an order that differs per JVM, which would
+            // give every node in a cluster a different key for the same user.
+            if (!shareAcrossUsers) {
+                sb.append("|user=").append(access.userId()).append("|roles=").append(new java.util.TreeSet<>(access.roles()));
+            }
+            sb.append("|attrs=").append(new TreeMap<>(access.attributes()));
+        }
+        return sb.toString();
+    }
+
+    /** Which physical backend a statement runs on: the router's choice, the session's own scope, and any
+     * identity the front end supplied because the target alone is ambiguous (orawire's bridge mode). */
+    private static String backendIdentity(Statement statement) {
+        StringBuilder sb = new StringBuilder();
+        var session = statement.sessionCache();
+        if (session != null && !session.keyScope().isEmpty()) {
+            sb.append(session.keyScope());
+        }
+        var scope = statement.backendScope();
+        if (scope != null) {
+            sb.append("|scope=").append(scope.label()).append(new java.util.TreeSet<>(scope.allowedBackends()))
+                    .append('>').append(scope.defaultBackend());
+        }
+        return sb.toString();
+    }
+
+    private static String bindsKey(List<Object> binds) {
+        if (binds == null || binds.isEmpty()) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder("[");
+        for (Object b : binds) {
+            if (b == null) {
+                sb.append("null");
+            } else if (b instanceof byte[] bytes) {
+                sb.append("bytes:").append(java.util.Base64.getEncoder().encodeToString(bytes));
+            } else {
+                // The type too: 1 and '1' are not the same bind to every backend.
+                sb.append(b.getClass().getSimpleName()).append(':').append(b);
+            }
+            sb.append(',');
+        }
+        return sb.append(']').toString();
     }
 
     /** Called once from {@code Main} right after the shared collector is constructed. */
@@ -367,7 +540,7 @@ public final class CacheStage implements PipelineStage {
      *      known row-cacheable table -- either way, the caller falls through to this stage's
      *      original behavior untouched. Otherwise fully handles the statement (cache hit, or a
      *      real execution that then populates the row cache) and returns the result directly. */
-    private ExecutionResult tryRowCacheLookup(Statement statement, PipelineChain next) throws SQLException {
+    private ExecutionResult tryRowCacheLookup(Statement statement, PipelineChain next, boolean lookupOnly) throws SQLException {
         if (rowCache == null) {
             return null;
         }
@@ -402,7 +575,7 @@ public final class CacheStage implements PipelineStage {
                 }
             }
             if (table != null) {
-                return lookupOrExecuteAndCache(RowCache.key(table, pk, sk), "item", statement, next);
+                return lookupOrExecuteAndCache(RowCache.key(table, pk, sk), "item", statement, next, lookupOnly);
             }
         }
 
@@ -411,7 +584,7 @@ public final class CacheStage implements PipelineStage {
             if (m.matches()) {
                 String table = normalizeTable(m.group(1) + "." + m.group(2));
                 if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    return lookupOrExecuteAndCache(RowCache.key(table, String.valueOf(binds.get(0)), null), "doc", statement, next);
+                    return lookupOrExecuteAndCache(RowCache.key(table, String.valueOf(binds.get(0)), null), "doc", statement, next, lookupOnly);
                 }
             }
         }
@@ -425,7 +598,8 @@ public final class CacheStage implements PipelineStage {
      * dynamowire one); a miss executes for real and populates the cache from the single returned
      * column's value, whatever that value's shape is for this table (dynamowire's typed item
      * JSON, mongowire's document JSON) -- this method doesn't need to know or care which. */
-    private ExecutionResult lookupOrExecuteAndCache(String key, String valueColumnName, Statement statement, PipelineChain next) throws SQLException {
+    private ExecutionResult lookupOrExecuteAndCache(String key, String valueColumnName, Statement statement,
+            PipelineChain next, boolean lookupOnly) throws SQLException {
         long start = System.nanoTime();
         String cached = rowCache.get(key);
         if (cached != null) {
@@ -441,61 +615,13 @@ public final class CacheStage implements PipelineStage {
             return ExecutionResult.ofQuery(List.of(column), List.of(List.of(cached)));
         }
         ExecutionResult result = next.proceed(statement);
-        if (result.isQuery() && result.rows().size() == 1) {
+        if (!lookupOnly && result.isQuery() && result.rows().size() == 1) {
             List<Object> row = result.rows().get(0);
             if (!row.isEmpty() && row.get(0) != null) {
                 rowCache.put(key, row.get(0).toString());
             }
         }
         return result;
-    }
-
-    /** As {@link #invalidate(String)}, but for the shared row cache: only fires when a write's
-     * WHERE clause pins every one of a row-cacheable table's key columns (see {@code ROW_WRITE}'s
-     * own comment above for why that's the only case it's safe to act on). */
-    private void invalidateRowCacheForPointWrite(Statement statement) {
-        if (rowCache == null) {
-            return;
-        }
-        String sql = statement.sqlText();
-        List<Object> binds = statement.bindParams();
-
-        if (rowTableLookup != null) {
-            Matcher m = ROW_WRITE.matcher(sql);
-            if (m.matches()) {
-                String table = normalizeTable(m.group(1) != null ? m.group(1) : m.group(2));
-                Boolean hasSk = rowTableLookup.hasSortKey(table);
-                boolean suppliedSk = m.group(3) != null;
-                // Table has a sort key but this write only pinned the partition key (or vice
-                // versa, which the regex shouldn't even let happen) -- can't safely name one
-                // exact row, so hasSk must agree with what the WHERE clause actually supplied.
-                if (hasSk != null && hasSk == suppliedSk) {
-                    int needed = suppliedSk ? 2 : 1;
-                    if (binds != null && binds.size() >= needed) {
-                        // pk_value = ? [AND sk_value = ?] is pinned at the very end of the matched
-                        // SQL by ROW_WRITE's own anchor ($), so its bind(s) are always the LAST
-                        // one or two elements of bindParams -- NOT necessarily index 0/1. An
-                        // UPDATE's own SET clause can (and typically does) bind earlier values
-                        // first, e.g. "UPDATE t SET item = ? WHERE pk_value = ?" has bindParams =
-                        // [newItemJson, pk], not [pk, ...].
-                        String pk = String.valueOf(binds.get(binds.size() - needed));
-                        String sk = suppliedSk ? String.valueOf(binds.get(binds.size() - 1)) : null;
-                        rowCache.invalidate(RowCache.key(table, pk, sk));
-                        return;
-                    }
-                }
-            }
-        }
-
-        if (mongoTableLookup != null) {
-            Matcher m = MONGO_ROW_WRITE.matcher(sql);
-            if (m.matches()) {
-                String table = normalizeTable(m.group(1) != null ? m.group(1) + "." + m.group(2) : m.group(3) + "." + m.group(4));
-                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    rowCache.invalidate(RowCache.key(table, String.valueOf(binds.get(binds.size() - 1)), null));
-                }
-            }
-        }
     }
 
     /**
@@ -515,7 +641,7 @@ public final class CacheStage implements PipelineStage {
      *      (and nothing else) -- the caller falls through to this stage's existing behavior
      *      untouched, same contract as {@link #tryRowCacheLookup}.
      */
-    private ExecutionResult tryGenericPkLookup(Statement statement, PipelineChain next) throws SQLException {
+    private ExecutionResult tryGenericPkLookup(Statement statement, PipelineChain next, boolean lookupOnly) throws SQLException {
         if (primaryKeysByTable.isEmpty()) {
             return null;
         }
@@ -540,20 +666,22 @@ public final class CacheStage implements PipelineStage {
         if (binds == null || binds.size() < pkColumns.size()) {
             return null;
         }
-        String key = genericPkKey(table, pkColumns, localPositions, binds);
-        return lookupOrExecuteAndCacheGeneric(key, statement, next);
+        String rowKey = pkRowKey(statement, table, pkColumns, localPositions, binds);
+        return lookupOrExecuteAndCacheGeneric(rowKey, variantKey(statement), statement, next, lookupOnly);
     }
 
-    private ExecutionResult lookupOrExecuteAndCacheGeneric(String key, Statement statement, PipelineChain next) throws SQLException {
+    private ExecutionResult lookupOrExecuteAndCacheGeneric(String rowKey, String variant, Statement statement,
+            PipelineChain next, boolean lookupOnly) throws SQLException {
         long start = System.nanoTime();
-        byte[] cached = pkRowCache.get(key);
+        HashMap<String, byte[]> variants = pkRowCache.get(rowKey);
+        byte[] cached = variants == null ? null : variants.get(variant);
         if (cached != null) {
             stats.hit(CacheStats.TIER_PK, extractFromTarget(statement.sqlText()));
             if (sqlMetrics != null) {
                 sqlMetrics.recordRttOutcome(com.sayonora.warp.core.SqlMetricsCollector.protocolName(statement.sourceDialect()),
                         com.sayonora.warp.core.SqlMetricsCollector.OUTCOME_CACHE_HIT, System.nanoTime() - start);
             }
-            log.debug("generic pk cache hit: {}", key);
+            log.debug("generic pk cache hit: {}", rowKey);
             return deserialize(cached);
         }
         stats.miss(CacheStats.TIER_PK, extractFromTarget(statement.sqlText()));
@@ -563,53 +691,40 @@ public final class CacheStage implements PipelineStage {
         // found isn't actually unique, e.g. a stale/incorrect discovery), don't cache it: better a
         // cache miss forever than caching a result under a key that could collide with a different
         // row later.
-        if (result.isQuery() && result.rows().size() <= 1) {
+        if (!lookupOnly && result.isQuery() && result.rows().size() <= 1) {
             // Synchronous -- see handleCacheableSelect's own comment on why an async populate here
             // was reverted (breaks the immediate "populate, then read the same key" guarantee
             // CacheStageGenericPkTest already encodes).
-            pkRowCache.put(key, serialize(result));
+            pkRowCache.invoke(rowKey, new AddVariantProcessor(variant, serialize(result)));
         }
         return result;
     }
 
-    /** As {@link #invalidateRowCacheForPointWrite}, for the generic PK cache above. */
-    private void invalidateGenericPkForPointWrite(Statement statement) {
-        if (primaryKeysByTable.isEmpty()) {
-            return;
+    /** One row of one table on one backend, as of the table's current generation. Deliberately free of
+     * user, tenant and SQL text: a point write only knows the row, and must reach every variant. */
+    private String pkRowKey(Statement statement, String table, List<String> pkColumns, List<Integer> localPositions,
+            List<Object> whereLocalBinds) {
+        StringBuilder sb = new StringBuilder("pk2|").append(generations.pkKey(bareTableName(table)))
+                .append('|').append(statement.targetBackend()).append('|').append(backendIdentity(statement))
+                .append('|').append(table);
+        for (int i = 0; i < pkColumns.size(); i++) {
+            sb.append('|').append(pkColumns.get(i)).append('=').append(whereLocalBinds.get(localPositions.get(i)));
         }
-        String sql = statement.sqlText();
-        Matcher m = GENERIC_WRITE.matcher(sql);
-        if (!m.matches()) {
-            return;
+        return sb.toString();
+    }
+
+    /** What distinguishes one reader's answer for a row from another's: tenant, dialect, who is asking, the exact SQL (column list, aliases). */
+    private String variantKey(Statement statement) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(statement.tenantId()).append('|').append(shareAcrossProtocols ? "*" : statement.sourceDialect()).append('|');
+        var access = statement.accessContext();
+        if (!access.isAnonymous()) {
+            if (!shareAcrossUsers) {
+                sb.append("user=").append(access.userId()).append("|roles=").append(new java.util.TreeSet<>(access.roles())).append('|');
+            }
+            sb.append("attrs=").append(new TreeMap<>(access.attributes())).append('|');
         }
-        String table = normalizeTable(m.group(1) != null ? m.group(1) : m.group(2));
-        List<String> pkColumns = primaryKeysByTable.get(bareTableName(table));
-        if (pkColumns == null) {
-            return;
-        }
-        String whereClause = m.group(3);
-        List<Integer> localPositions = exactPkBindPositions(whereClause, pkColumns);
-        if (localPositions == null) {
-            return;
-        }
-        List<Object> binds = statement.bindParams();
-        if (binds == null) {
-            return;
-        }
-        // Unlike the SELECT side, an UPDATE's SET clause can (and typically does) bind values
-        // BEFORE the WHERE clause's own binds -- same reasoning ROW_WRITE's own comment above
-        // already documents. The WHERE clause's own N binds are therefore always the LAST N
-        // elements of bindParams, whatever N (the PK's real column count) turns out to be, not
-        // necessarily indices 0..N-1.
-        int whereBindCount = pkColumns.size();
-        if (binds.size() < whereBindCount) {
-            return;
-        }
-        int globalWhereStart = binds.size() - whereBindCount;
-        List<Object> globalBinds = binds.subList(globalWhereStart, binds.size());
-        String key = genericPkKey(table, pkColumns, localPositions, globalBinds);
-        pkRowCache.remove(key);
-        log.debug("generic pk cache invalidated: {}", key);
+        return sb.append(statement.sqlText()).toString();
     }
 
     /**
@@ -659,22 +774,412 @@ public final class CacheStage implements PipelineStage {
         return positions;
     }
 
-    private static String genericPkKey(String table, List<String> pkColumns, List<Integer> localPositions, List<Object> whereLocalBinds) {
-        StringBuilder sb = new StringBuilder("pk|").append(table);
-        for (int i = 0; i < pkColumns.size(); i++) {
-            sb.append('|').append(pkColumns.get(i)).append('=').append(whereLocalBinds.get(localPositions.get(i)));
-        }
-        return sb.toString();
+    // ------------------------------------------------------------------------------------------
+    // writes
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * What a statement changes, as far as can be told from its text and from what the client and the
+     * operator declared about it.
+     *
+     * @param kind WRITE or DDL: the tables the text names, plus {@code declared}. OPAQUE: {@code declared}
+     *      is the whole list, unless {@code everything}
+     */
+    private record Writes(CacheSql.Kind kind, boolean everything, Set<String> declared) {
+        static final Writes ANYTHING = new Writes(CacheSql.Kind.OPAQUE, true, Set.of());
     }
 
-    /** {@code table} here may be {@code "schema.table"} (whatever the SQL's FROM/UPDATE/DELETE
-     * target literally was) or a bare name -- {@link PrimaryKeyCatalog} keys its map by bare table
-     * name only (see its own javadoc on that simplification), so this strips any schema prefix
-     * before the map lookup. */
-    private static String bareTableName(String normalizedTable) {
-        int dot = normalizedTable.indexOf('.');
-        return dot > 0 ? normalizedTable.substring(dot + 1) : normalizedTable;
+    /** @return {@code null} for a statement that changes nothing */
+    private Writes writesOf(Statement statement, CacheSql.Kind kind) {
+        CacheDirective directive = statement.cacheDirective();
+        // A front end may have turned a procedure call into a SELECT; it says so here.
+        String procedure = directive == null ? null : directive.procedureCall();
+        boolean hinted = directive != null && directive.hinted();
+        boolean opaque = kind == CacheSql.Kind.OPAQUE || procedure != null;
+        boolean namesTables = kind == CacheSql.Kind.WRITE || kind == CacheSql.Kind.DDL;
+        ProcedureTables routines = this.procedureTables;
+        if (!opaque && !hinted && !routines.mightMention(statement.sqlText())) {
+            return namesTables ? new Writes(kind, false, Set.of()) : null;
+        }
+        String code = ProcedureTables.code(statement.sqlText(), statement.sourceDialect());
+        ProcedureTables.Effect declared = routines.functionsMentioned(code);
+        if (hinted) {
+            declared = declared.plus(new ProcedureTables.Effect(directive.tables(), directive.everything()));
+        }
+        if (opaque) {
+            ProcedureTables.Effect covered = procedure != null ? routines.forCall(procedure) : routines.coverCalls(code);
+            // A stored procedure, an anonymous block, or text that could not be read: unless somebody has
+            // said what it writes, it may have written anything.
+            if (code == null || (covered == null && !hinted)) {
+                return Writes.ANYTHING;
+            }
+            if (covered != null) {
+                declared = declared.plus(covered);
+            }
+            if (declared.everything()) {
+                return Writes.ANYTHING;
+            }
+            Set<String> tables = new LinkedHashSet<>(declared.tables());
+            tables.addAll(mentionedTables(code));
+            return new Writes(CacheSql.Kind.OPAQUE, false, tables);
+        }
+        if (declared.everything()) {
+            return Writes.ANYTHING;
+        }
+        if (namesTables) {
+            return new Writes(kind, false, declared.tables());
+        }
+        // A SELECT (or anything else) that is declared to write: never cached, and invalidates what was declared.
+        return declared.tables().isEmpty() ? null : new Writes(CacheSql.Kind.OPAQUE, false, declared.tables());
     }
+
+    /**
+     * {@code warp_invalidate(...)}: the client says these tables have changed. In a transaction it takes
+     * effect at COMMIT and is forgotten on ROLLBACK; outside one, at once.
+     *
+     * @return how many of the named tables Warp caches
+     */
+    int declareInvalidation(Statement statement, Set<String> tables, boolean everything) {
+        WritePlan plan = new WritePlan();
+        int cached = 0;
+        if (everything) {
+            plan.everything = true;
+            cached = cacheTableNames.size();
+        } else {
+            addDeclared(plan, tables);
+            plan.touched.addAll(plan.tables);
+            Set<String> known = new HashSet<>();
+            for (TablePattern tp : mentionPatterns) {
+                known.add(tp.bare());
+            }
+            for (String table : plan.tables) {
+                if (known.contains(table) || plan.rowCacheTables.contains(table)) {
+                    cached++;
+                } else {
+                    log.warn("warp_invalidate named '{}', which Warp does not cache (see WARP_CACHE_TABLES)", table);
+                }
+            }
+        }
+        SessionCacheContext session = statement.sessionCache();
+        if (session != null && session.deferWrites()) {
+            session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("warp_invalidate at commit"));
+        } else {
+            plan.apply("warp_invalidate");
+        }
+        return cached;
+    }
+
+    /** Every cached trace of each table goes: its query results, primary-key rows and shared rows. */
+    private void addDeclared(WritePlan plan, Set<String> tables) {
+        for (String table : tables) {
+            String normalized = normalizeTable(table);
+            String bare = bareTableName(normalized);
+            plan.tables.add(bare);
+            plan.pkPrecise.remove(bare);
+            int dot = normalized.indexOf('.');
+            String rows = rowCache == null ? null : rowCacheKeyFor(dot > 0 ? normalized.substring(0, dot) : null, bare);
+            if (rows != null) {
+                plan.rowCacheTables.add(rows);
+            }
+        }
+    }
+
+    private ExecutionResult handleWrite(Statement statement, PipelineChain next, Writes writes) throws SQLException {
+        ExecutionResult result;
+        try {
+            result = next.proceed(statement);
+        } catch (SQLException | RuntimeException e) {
+            // A failed statement normally changed nothing, so it invalidates nothing (a duplicate-key
+            // INSERT must not empty the cache). A failed CALL is different: it may have run half its body.
+            if (writes.kind() == CacheSql.Kind.OPAQUE) {
+                finishWrite(statement, writes);
+            }
+            throw e;
+        }
+        finishWrite(statement, writes);
+        return result;
+    }
+
+    private void finishWrite(Statement statement, Writes writes) {
+        WritePlan plan = planFor(statement, writes);
+        SessionCacheContext session = statement.sessionCache();
+        if (session == null || !session.deferWrites()) {
+            plan.apply("write through Warp");
+            return;
+        }
+        // Not final until COMMIT, and not real at all after ROLLBACK. Nobody else can see it yet, so
+        // their cached copies are still right; it is applied (or dropped) when the transaction ends.
+        session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("commit through Warp"));
+        if (writes.kind() == CacheSql.Kind.DDL || writes.kind() == CacheSql.Kind.OPAQUE) {
+            session.possiblyCommitted("DDL or a procedure call");
+        }
+    }
+
+    /** What one write invalidates, worked out once and applied now or at COMMIT. */
+    private final class WritePlan {
+        /** Cached tables whose query results (and, unless in {@link #pkPrecise}, primary-key rows) must go. */
+        final Set<String> tables = new LinkedHashSet<>();
+        /** Every table the statement names, cached or not, for the session's read-your-writes check. */
+        final Set<String> touched = new LinkedHashSet<>();
+        /** Tables whose primary-key tier is handled by removing exact rows ({@link #pkRowKeys}) instead of bumping. */
+        final Set<String> pkPrecise = new HashSet<>();
+        final List<String> pkRowKeys = new ArrayList<>();
+        final List<String> rowCacheKeys = new ArrayList<>();
+        final Set<String> rowCacheTables = new LinkedHashSet<>();
+        boolean everything;
+
+        void apply(String source) {
+            if (everything) {
+                invalidateEverything(source);
+                return;
+            }
+            for (String table : tables) {
+                generations.bumpResult(table);
+                if (!pkPrecise.contains(table)) {
+                    generations.bumpPk(table);
+                }
+                int removed = invalidateIndexEntry(table);
+                stats.tableInvalidated(table, removed, source);
+                if (removed > 0) {
+                    log.debug("cache invalidation: table={} removed {} entries ({})", table, removed, source);
+                }
+            }
+            if (!pkRowKeys.isEmpty()) {
+                pkRowCache.removeAll(new HashSet<>(pkRowKeys));
+            }
+            RowCache rc = rowCache;
+            if (rc != null) {
+                for (String key : rowCacheKeys) {
+                    rc.invalidate(key);
+                }
+                for (String table : rowCacheTables) {
+                    rc.invalidateTable(table);
+                }
+            }
+        }
+    }
+
+    private WritePlan planFor(Statement statement, Writes writes) {
+        WritePlan plan = new WritePlan();
+        if (writes.kind() == CacheSql.Kind.OPAQUE) {
+            plan.everything = writes.everything();
+            addDeclared(plan, writes.declared());
+            plan.touched.addAll(plan.tables);
+            return plan;
+        }
+        String sql = statement.sqlText();
+        plan.tables.addAll(mentionedTables(sql));
+        String target = extractWriteTarget(sql);
+        if (target != null) {
+            plan.touched.add(bareTableName(normalizeTable(target)));
+        }
+        PkPointWrite pk = genericPointWrite(statement);
+        if (pk != null) {
+            plan.pkRowKeys.add(pk.rowKey());
+            plan.pkPrecise.add(pk.table());
+            plan.tables.add(pk.table());
+        }
+        RowWrite row = rowCacheWrite(statement, target);
+        if (row != null) {
+            if (row.exactKey() != null) {
+                plan.rowCacheKeys.add(row.exactKey());
+            }
+            if (row.tableToClear() != null) {
+                plan.rowCacheTables.add(row.tableToClear());
+            }
+        }
+        addDeclared(plan, writes.declared());
+        plan.touched.addAll(plan.tables);
+        return plan;
+    }
+
+    /** The table of a write that a cached row of dynamowire/mongowire could belong to, and the one exact row if the WHERE names it. */
+    private record RowWrite(String exactKey, String tableToClear) {
+    }
+
+    /**
+     * As {@link #invalidate}'s old point-write shortcut, for the shared row cache: an UPDATE/DELETE whose
+     * WHERE clause pins every key column of a row-cacheable table removes just that row. Any other write
+     * to such a table clears the whole table's rows -- narrowing only ever happens when the row is certain.
+     */
+    private RowWrite rowCacheWrite(Statement statement, String writeTarget) {
+        if (rowCache == null) {
+            return null;
+        }
+        String sql = statement.sqlText();
+        List<Object> binds = statement.bindParams();
+
+        if (rowTableLookup != null) {
+            Matcher m = ROW_WRITE.matcher(sql);
+            if (m.matches()) {
+                String table = normalizeTable(m.group(1) != null ? m.group(1) : m.group(2));
+                Boolean hasSk = rowTableLookup.hasSortKey(table);
+                boolean suppliedSk = m.group(3) != null;
+                // Table has a sort key but this write only pinned the partition key (or vice
+                // versa, which the regex shouldn't even let happen) -- can't safely name one
+                // exact row, so hasSk must agree with what the WHERE clause actually supplied.
+                if (hasSk != null && hasSk == suppliedSk) {
+                    int needed = suppliedSk ? 2 : 1;
+                    if (binds != null && binds.size() >= needed) {
+                        // pk_value = ? [AND sk_value = ?] is pinned at the very end of the matched
+                        // SQL by ROW_WRITE's own anchor ($), so its bind(s) are always the LAST
+                        // one or two elements of bindParams -- NOT necessarily index 0/1. An
+                        // UPDATE's own SET clause can (and typically does) bind earlier values
+                        // first, e.g. "UPDATE t SET item = ? WHERE pk_value = ?" has bindParams =
+                        // [newItemJson, pk], not [pk, ...].
+                        String pk = String.valueOf(binds.get(binds.size() - needed));
+                        String sk = suppliedSk ? String.valueOf(binds.get(binds.size() - 1)) : null;
+                        return new RowWrite(RowCache.key(table, pk, sk), null);
+                    }
+                }
+            }
+        }
+        if (mongoTableLookup != null) {
+            Matcher m = MONGO_ROW_WRITE.matcher(sql);
+            if (m.matches()) {
+                String table = normalizeTable(m.group(1) != null ? m.group(1) + "." + m.group(2) : m.group(3) + "." + m.group(4));
+                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
+                    return new RowWrite(RowCache.key(table, String.valueOf(binds.get(binds.size() - 1)), null), null);
+                }
+            }
+        }
+        if (writeTarget != null) {
+            String table = normalizeTable(writeTarget);
+            boolean dynamo = rowTableLookup != null && rowTableLookup.hasSortKey(table) != null;
+            boolean mongo = mongoTableLookup != null && mongoTableLookup.test(table);
+            if (dynamo || mongo) {
+                return new RowWrite(null, table);
+            }
+        }
+        return null;
+    }
+
+    private record PkPointWrite(String table, String rowKey) {
+    }
+
+    /** As the row-cache shortcut above, for the generic PK tier: an UPDATE/DELETE by exact primary key removes that one row. */
+    private PkPointWrite genericPointWrite(Statement statement) {
+        if (primaryKeysByTable.isEmpty()) {
+            return null;
+        }
+        Matcher m = GENERIC_WRITE.matcher(statement.sqlText());
+        if (!m.matches()) {
+            return null;
+        }
+        String table = normalizeTable(m.group(1) != null ? m.group(1) : m.group(2));
+        List<String> pkColumns = primaryKeysByTable.get(bareTableName(table));
+        if (pkColumns == null) {
+            return null;
+        }
+        List<Integer> localPositions = exactPkBindPositions(m.group(3), pkColumns);
+        if (localPositions == null) {
+            return null;
+        }
+        List<Object> binds = statement.bindParams();
+        if (binds == null) {
+            return null;
+        }
+        // Unlike the SELECT side, an UPDATE's SET clause can (and typically does) bind values
+        // BEFORE the WHERE clause's own binds -- same reasoning ROW_WRITE's own comment above
+        // already documents. The WHERE clause's own N binds are therefore always the LAST N
+        // elements of bindParams, whatever N (the PK's real column count) turns out to be, not
+        // necessarily indices 0..N-1.
+        int whereBindCount = pkColumns.size();
+        if (binds.size() < whereBindCount) {
+            return null;
+        }
+        List<Object> whereBinds = binds.subList(binds.size() - whereBindCount, binds.size());
+        return new PkPointWrite(bareTableName(table), pkRowKey(statement, table, pkColumns, localPositions, whereBinds));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // invalidation entry points (also used by the admin API and the change-feed listener)
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Invalidates every cached result and primary-key row of one table, wherever the change came from.
+     * {@code orders} and {@code public.orders} are the same table here: entries are indexed and keyed by
+     * the bare name, so a schema qualifier on either side makes no difference. Over-invalidating costs
+     * one backend round trip; under-invalidating serves a stale row.
+     *
+     * @param schema the table's schema, or {@code null} when the caller only knows the bare name
+     */
+    public void invalidateTable(String schema, String table) {
+        invalidateTable(schema, table, "external write (NOTIFY)");
+    }
+
+    /** As {@link #invalidateTable(String, String)}, recording {@code source} in the invalidation activity feed. */
+    public void invalidateTable(String schema, String table, String source) {
+        if (table == null || table.isBlank()) {
+            return;
+        }
+        WritePlan plan = new WritePlan();
+        plan.tables.add(bareTableName(normalizeTable(table)));
+        plan.apply(source);
+    }
+
+    /**
+     * Drops EVERY result-cache entry and the whole {@code keysByTable} index -- the blunt tool
+     * {@link CacheInvalidationListener} reaches for on every LISTEN (re)connect, because NOTIFY is
+     * not durable: any write committed while the LISTEN connection was down produced a
+     * notification nobody received, and there's no way to know which tables it touched. {@code
+     * reason} is logged so an operator can tell a startup clear from a reconnect-after-outage one.
+     */
+    public void clearAll(String reason) {
+        // The token first: an entry stored by a read that is in flight right now lands under the old one.
+        generations.bumpAll();
+        IgniteCache<String, byte[]> results = this.resultCache;
+        IgniteCache<String, java.util.Set<String>> index = this.keysByTable;
+        int before = results.size();
+        results.clear();
+        index.clear();
+        stats.cleared(before, reason);
+        log.info("cache invalidation: cleared the whole result cache ({} entries) -- {}", before, reason);
+    }
+
+    private int invalidateIndexEntry(String normalized) {
+        // Read the volatile fields once per call, not once per stage lifetime -- reconfigure()
+        // swaps resultCache for a fresh instance on a TTL change, and a listener thread calling
+        // in here concurrently must see the instance the read path is currently using.
+        IgniteCache<String, byte[]> results = this.resultCache;
+        IgniteCache<String, java.util.Set<String>> index = this.keysByTable;
+        java.util.Set<String> keys = index.get(normalized);
+        if (keys == null || keys.isEmpty()) {
+            return 0;
+        }
+        results.removeAll(new HashSet<>(keys));
+        index.remove(normalized);
+        return keys.size();
+    }
+
+    /**
+     * The {@link RowCache} physical-table key prefix for a Postgres {@code (schema, table)} pair,
+     * as decided by the two protocol lookups this stage already holds -- or {@code null} when
+     * neither protocol claims the table (no row-cache entries can exist for it, so a listener has
+     * nothing to invalidate there). dynamowire keys by the BARE {@code dynamo_item_*} name (see
+     * {@code OperationHandlers#cacheKeyFor}); mongowire keys by {@code db.collection} as
+     * {@code MongoCommandDispatcher} spells it -- case-preserved -- while this stage's own SQL-side
+     * fast path lower-cases the same pair, so the mongowire case returns the case-preserved
+     * spelling and the caller is expected to also try {@link #normalizeTable}'s lower-cased form.
+     */
+    public String rowCacheKeyFor(String schema, String table) {
+        if (table == null) {
+            return null;
+        }
+        RowTableLookup dynamo = this.rowTableLookup;
+        if (dynamo != null && dynamo.hasSortKey(normalizeTable(table)) != null) {
+            return normalizeTable(table);
+        }
+        java.util.function.Predicate<String> mongo = this.mongoTableLookup;
+        if (mongo != null && schema != null && mongo.test(normalizeTable(schema + "." + table))) {
+            return schema + "." + table;
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // helpers
+    // ------------------------------------------------------------------------------------------
 
     private static byte[] serialize(ExecutionResult result) {
         try (ByteArrayOutputStream bytes = new ByteArrayOutputStream(); ObjectOutputStream out = new ObjectOutputStream(bytes)) {
@@ -694,46 +1199,71 @@ public final class CacheStage implements PipelineStage {
         }
     }
 
-    private boolean matchesAnyPattern(String sql) {
-        for (Pattern pattern : cachePatterns) {
-            if (pattern.matcher(sql).find()) {
-                return true;
+    /** The configured cache tables this SELECT names -- what its entry is indexed under. Empty means "not cached". */
+    private List<String> matchedCacheTables(String sql) {
+        List<String> matched = null;
+        for (TablePattern tp : readPatterns) {
+            if (tp.pattern().matcher(sql).find()) {
+                if (matched == null) {
+                    matched = new ArrayList<>(2);
+                }
+                if (!matched.contains(tp.bare())) {
+                    matched.add(tp.bare());
+                }
             }
         }
-        return false;
+        return matched == null ? List.of() : matched;
     }
 
-    static String cacheKey(Statement statement) {
-        String accessContextPart = statement.accessContext().isAnonymous()
-                ? ""
-                : "|access=" + statement.accessContext().attributes();
-        return statement.tenantId() + "|" + statement.targetBackend() + "|" + statement.sqlText()
-                + "|" + statement.bindParams() + accessContextPart;
-    }
-
-    /** Off the response critical path, same reasoning as {@link #handleCacheableSelect}'s own
-     * {@code putAsync} above -- this only maintains the invalidation index, it can never affect
-     * what a concurrent reader sees for {@code cacheKey} itself (that's {@code resultCache}, a
-     * separate cache entry). Worst case if this races with an invalidation: one extra stale read
-     * survives until TTL, the exact same "conservative, not incorrect" tradeoff this class's own
-     * {@link #invalidate(String)} javadoc already documents for the synchronous path this replaces. */
-    /** Stays synchronous, deliberately -- {@link #invalidate(String)} reads this same index on a
-     * concurrent write to the same table, so a read's cache key must be durably recorded here
-     * before this call (and therefore the read's own response) returns; making this async would
-     * open a real window where a write landing right after a read gets served finishes its own
-     * invalidation scan BEFORE the read's key is indexed, leaving that read's now-stale cache
-     * entry un-invalidated -- silently serving stale data after a write, exactly the kind of race
-     * the fix for this class was told to avoid introducing. What IS a safe, real win here: this
-     * used to be two separate synchronous Ignite round trips (a {@code get} then a {@code put}) --
-     * collapsed into one atomic {@code invoke}, so it's the same guarantee for half the network
-     * cost. */
-    private void recordKeyForTable(String cacheKey, String sql) {
-        String table = extractFromTarget(sql);
-        if (table == null) {
-            return;
+    /** Every table a write could have made stale cached data for that this statement names. */
+    private Set<String> mentionedTables(String sql) {
+        Set<String> out = new LinkedHashSet<>();
+        for (TablePattern tp : mentionPatterns) {
+            if (tp.pattern().matcher(sql).find()) {
+                out.add(tp.bare());
+            }
         }
-        String normalized = normalizeTable(table);
-        keysByTable.invoke(normalized, new AddKeyEntryProcessor(cacheKey));
+        return out;
+    }
+
+    private Set<String> tablesOfRead(String sql) {
+        Set<String> tables = mentionedTables(sql);
+        String from = extractFromTarget(sql);
+        if (from != null) {
+            tables.add(bareTableName(normalizeTable(from)));
+        }
+        return tables;
+    }
+
+    /** {@code table} here may be {@code "schema.table"} (whatever the SQL's FROM/UPDATE/DELETE
+     * target literally was) or a bare name -- {@link PrimaryKeyCatalog} keys its map by bare table
+     * name only (see its own javadoc on that simplification), so this strips any schema prefix
+     * before the map lookup. */
+    private static String bareTableName(String normalizedTable) {
+        int dot = normalizedTable.indexOf('.');
+        return dot > 0 ? normalizedTable.substring(dot + 1) : normalizedTable;
+    }
+
+    /** Lower-cases an identifier the same way every index/row-cache key in this stage does --
+     * public so a caller of {@link #rowCacheKeyFor} can derive the SQL-side spelling too. */
+    public static String normalizeTable(String table) {
+        return table.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    static String extractWriteTarget(String sql) {
+        Matcher m = WRITE_TARGET.matcher(sql);
+        if (!m.find()) {
+            return null;
+        }
+        return m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
+    }
+
+    static String extractFromTarget(String sql) {
+        Matcher m = FROM_TARGET.matcher(sql);
+        if (!m.find()) {
+            return null;
+        }
+        return m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
     }
 
     /**
@@ -766,131 +1296,24 @@ public final class CacheStage implements PipelineStage {
         }
     }
 
-    private void invalidate(String sql) {
-        String table = extractWriteTarget(sql);
-        if (table == null) {
-            log.debug("cache invalidation: couldn't isolate a write target in \"{}\" — leaving cache as-is until TTL expiry", sql);
-            return;
-        }
-        // WRITE_TARGET's single capture group is either "orders" or "public.orders" -- split it
-        // the same way invalidateTable's own two-spelling removal below expects, so a regex-driven
-        // invalidation and a LISTEN/NOTIFY-driven one (CacheInvalidationListener) go through the
-        // exact same code path and can never disagree about which index entries to drop.
-        int dot = table.indexOf('.');
-        if (dot > 0) {
-            invalidateTable(table.substring(0, dot), table.substring(dot + 1), "write through Warp");
-        } else {
-            invalidateTable(null, table, "write through Warp");
-        }
-    }
+    /** As {@link AddKeyEntryProcessor}: adds one reader's variant of a row's answer without losing the others'. */
+    private static final class AddVariantProcessor
+            implements EntryProcessor<String, HashMap<String, byte[]>, Void>, Serializable {
+        private final String variant;
+        private final byte[] result;
 
-    /**
-     * The one and only result-cache invalidation path -- reached both from this stage's own
-     * regex-driven {@link #invalidate(String)} on a Warp-executed write, and from
-     * {@link CacheInvalidationListener} on a Postgres {@code NOTIFY} for a write that never went
-     * through Warp at all.
-     *
-     * <p>{@code keysByTable} is keyed by whatever the cached SELECT literally wrote in its FROM
-     * clause (see {@link #recordKeyForTable}) -- {@code orders} and {@code public.orders} are two
-     * DIFFERENT index entries for the same physical table. So this removes BOTH spellings
-     * (lower-cased) whenever a schema is known, and just the bare one when it isn't. Conservative
-     * by design: over-removing costs one extra backend round trip on the next read; under-removing
-     * serves a stale row.
-     *
-     * @param schema the table's schema, or {@code null} when the caller only knows the bare name
-     */
-    public void invalidateTable(String schema, String table) {
-        invalidateTable(schema, table, "external write (NOTIFY)");
-    }
+        AddVariantProcessor(String variant, byte[] result) {
+            this.variant = variant;
+            this.result = result;
+        }
 
-    /** As {@link #invalidateTable(String, String)}, recording {@code source} in the invalidation activity feed. */
-    public void invalidateTable(String schema, String table, String source) {
-        if (table == null || table.isBlank()) {
-            return;
-        }
-        String bare = normalizeTable(table);
-        int removed = invalidateIndexEntry(bare);
-        if (schema != null && !schema.isBlank()) {
-            removed += invalidateIndexEntry(normalizeTable(schema + "." + table));
-        }
-        stats.tableInvalidated(schema == null || schema.isBlank() ? bare : schema + "." + bare, removed, source);
-        if (removed > 0) {
-            log.debug("cache invalidation: table={}{} removed {} entries", schema == null ? "" : schema + ".", bare, removed);
-        }
-    }
-
-    private int invalidateIndexEntry(String normalized) {
-        // Read the volatile fields once per call, not once per stage lifetime -- reconfigure()
-        // swaps resultCache for a fresh instance on a TTL change, and a listener thread calling
-        // in here concurrently must see the instance the read path is currently using.
-        IgniteCache<String, byte[]> results = this.resultCache;
-        IgniteCache<String, java.util.Set<String>> index = this.keysByTable;
-        java.util.Set<String> keys = index.get(normalized);
-        if (keys == null || keys.isEmpty()) {
-            return 0;
-        }
-        for (String key : keys) {
-            results.remove(key);
-        }
-        index.remove(normalized);
-        return keys.size();
-    }
-
-    /**
-     * Drops EVERY result-cache entry and the whole {@code keysByTable} index -- the blunt tool
-     * {@link CacheInvalidationListener} reaches for on every LISTEN (re)connect, because NOTIFY is
-     * not durable: any write committed while the LISTEN connection was down produced a
-     * notification nobody received, and there's no way to know which tables it touched. {@code
-     * reason} is logged so an operator can tell a startup clear from a reconnect-after-outage one.
-     */
-    public void clearAll(String reason) {
-        IgniteCache<String, byte[]> results = this.resultCache;
-        IgniteCache<String, java.util.Set<String>> index = this.keysByTable;
-        int before = results.size();
-        results.clear();
-        index.clear();
-        stats.cleared(before, reason);
-        log.info("cache invalidation: cleared the whole result cache ({} entries) -- {}", before, reason);
-    }
-
-    /**
-     * The {@link RowCache} physical-table key prefix for a Postgres {@code (schema, table)} pair,
-     * as decided by the two protocol lookups this stage already holds -- or {@code null} when
-     * neither protocol claims the table (no row-cache entries can exist for it, so a listener has
-     * nothing to invalidate there). dynamowire keys by the BARE {@code dynamo_item_*} name (see
-     * {@code OperationHandlers#cacheKeyFor}); mongowire keys by {@code db.collection} as
-     * {@code MongoCommandDispatcher} spells it -- case-preserved -- while this stage's own SQL-side
-     * fast path lower-cases the same pair, so the mongowire case returns the case-preserved
-     * spelling and the caller is expected to also try {@link #normalizeTable}'s lower-cased form.
-     */
-    public String rowCacheKeyFor(String schema, String table) {
-        if (table == null) {
+        @Override
+        public Void process(MutableEntry<String, HashMap<String, byte[]>> entry, Object... args) {
+            HashMap<String, byte[]> existing = entry.getValue();
+            HashMap<String, byte[]> variants = existing == null ? new HashMap<>() : new HashMap<>(existing);
+            variants.put(variant, result);
+            entry.setValue(variants);
             return null;
         }
-        RowTableLookup dynamo = this.rowTableLookup;
-        if (dynamo != null && dynamo.hasSortKey(normalizeTable(table)) != null) {
-            return normalizeTable(table);
-        }
-        java.util.function.Predicate<String> mongo = this.mongoTableLookup;
-        if (mongo != null && schema != null && mongo.test(normalizeTable(schema + "." + table))) {
-            return schema + "." + table;
-        }
-        return null;
-    }
-
-    /** Lower-cases an identifier the same way every index/row-cache key in this stage does --
-     * public so a caller of {@link #rowCacheKeyFor} can derive the SQL-side spelling too. */
-    public static String normalizeTable(String table) {
-        return table.toLowerCase(java.util.Locale.ROOT);
-    }
-
-    static String extractWriteTarget(String sql) {
-        Matcher m = WRITE_TARGET.matcher(sql);
-        return m.find() ? m.group(1) : null;
-    }
-
-    static String extractFromTarget(String sql) {
-        Matcher m = FROM_TARGET.matcher(sql);
-        return m.find() ? m.group(1) : null;
     }
 }

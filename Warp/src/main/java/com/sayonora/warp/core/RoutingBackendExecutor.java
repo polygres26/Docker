@@ -154,7 +154,17 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         }
     }
 
+    /** Wired by {@link StatementPipeline}: tells the result cache where this session's transactions begin and end. */
+    void attachSessionCache(SessionCacheContext context) {
+        this.sessionCache = context;
+    }
+
+    private volatile SessionCacheContext sessionCache;
+
     public void beginTransaction() {
+        if (sessionCache != null) {
+            sessionCache.begin();
+        }
         transactionConnections = new LinkedHashMap<>();
         cursorTargets = new LinkedHashMap<>();
         xaTransaction = new XaTransaction(recoveryLog);
@@ -181,6 +191,15 @@ public final class RoutingBackendExecutor implements BackendExecutor {
             }
         } catch (SQLException e) {
             firstFailure = e;
+        }
+        if (sessionCache != null) {
+            // A rollback means nothing was written. A COMMIT that threw may have applied on some
+            // branches, so it counts as committed: invalidating too much only costs a cache miss.
+            if (actuallyCommit) {
+                sessionCache.commit();
+            } else {
+                sessionCache.rollback();
+            }
         }
         if (writeTokens != null && actuallyCommit && firstFailure == null) {
             for (String name : transactionConnections.keySet()) {
