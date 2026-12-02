@@ -1002,9 +1002,17 @@ public final class RequestLoop {
             if (xaTransaction != null) {
                 xaTransaction.commit();
             } else {
-                pgConnection.commit();
-                if (oracleConnection != null) {
-                    runShadow(oracleConnection::commit, "commit");
+                // The client is told how the COMMIT on its own backend went; only a shadow's failure may be just logged.
+                // Behind Bridge mode (and dual-exec with Oracle authority) that backend is Oracle, and Postgres, if the
+                // session used it at all, is the shadow.
+                if (oracleIsAuthoritative()) {
+                    runShadow(pgConnection::commit, "commit");
+                    oracleConnection.commit();
+                } else {
+                    pgConnection.commit();
+                    if (oracleConnection != null) {
+                        runShadow(oracleConnection::commit, "commit");
+                    }
                 }
                 for (Connection replica : replicaConnections) {
                     runShadow(replica::commit, "commit");
