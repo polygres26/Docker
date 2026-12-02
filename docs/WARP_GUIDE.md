@@ -2863,9 +2863,10 @@ after the table below for what actually protects against staleness in that case.
   Postgres or SQL Server, and a procedure may `COMMIT` inside itself, so either moment alone would
   leave stale entries behind.
 - **Stored procedures and anonymous blocks.** `CALL`, `EXEC`/`EXECUTE`, `DO`, `DECLARE` and a PL/SQL
-  block may change any table, so each one invalidates **every** tier (a failed one too — it may have
-  run half its body). That is correct but blunt; declaring the tables a procedure writes is the planned
-  refinement. A plain `SELECT my_function()` whose body writes is *not* detected.
+  block may change any table, so unless Warp has been told what one writes (next section) it
+  invalidates **every** tier (a failed one too — it may have run half its body). That includes SQL
+  Server's `EXEC` and named-procedure RPCs, which Warp rewrites for a Postgres backend, and the PL/SQL
+  calls orawire runs directly on a real Oracle in Bridge mode.
 - **Settings.** `WARP_CACHE_SHARE_ACROSS_USERS` (default `false`: two users with different grants,
   row-level security or masking never share an entry), `WARP_CACHE_SHARE_ACROSS_PROTOCOLS` (default
   `false`: an Oracle-, MySQL- or SQL Server-emulating session runs with the emulation layer on, so the
@@ -2874,11 +2875,82 @@ after the table below for what actually protects against staleness in that case.
   and mongowire is keyed by physical table and key, not by protocol, and is unaffected by the
   protocol setting.
 - **Known limits.** A write that does not go through Warp is not seen (see the out-of-band section
-  below); neither is a write through a **view** or a **trigger** to a table the query does not name.
+  below); neither is a write through a **view** or a **trigger** to a table the query does not name,
+  nor a `SELECT my_function()` whose body writes, unless you declare it (next section).
   An exact-key point write removes one row, and a read that began before that commit can still store
   its pre-commit answer for that one row until the TTL — a window of one backend round trip; every
   other write form is closed by the generation token. In a cluster the tokens are replicated, so the
   same rules hold across nodes; without `WARP_CLUSTER_ENABLED` each node has its own cache.
+
+**Telling the cache what it cannot see.** A stored procedure, a trigger or a job inside the database
+changes tables without Warp reading the SQL that does it. There are three ways to say so.
+
+*1. `warp_invalidate`, tied to your commit.* A statement of its own, answered by Warp (it never reaches
+the backend), taking table names as quoted strings or bind parameters:
+
+| Front end | Forms |
+|---|---|
+| pgwire | `SELECT warp_invalidate('orders', 'order_items')` · `CALL warp_invalidate('orders')` · JDBC `{call warp_invalidate(?)}` |
+| mywire | `SELECT warp_invalidate('orders')` · `CALL warp_invalidate(?)` (use a `Statement`/`PreparedStatement`: Connector/J's `CallableStatement` does not work through Warp) |
+| mssqlwire | `SELECT warp_invalidate('orders')` · `EXEC warp_invalidate 'orders', 'order_items'` · JDBC `{call warp_invalidate(?)}` |
+| orawire (not Relay) | `SELECT warp_invalidate('orders') FROM dual` · `BEGIN warp_invalidate('orders'); END;` · JDBC `{call warp_invalidate(?)}` |
+
+- Inside a transaction it takes effect at **`COMMIT`** and is forgotten on **`ROLLBACK`**; outside one,
+  at once. Until the commit, your own session reads those tables from the backend. Typical use: make
+  the change Warp cannot see (a statement that fires a trigger, a `SELECT` of a function that writes),
+  then `warp_invalidate`, then `COMMIT`. It only adds: a `CALL` still invalidates everything by itself,
+  and narrowing that takes the comment or the map below.
+- One Oracle difference: the protocol never says on a query whether the client is in autocommit. If the
+  session has nothing uncommitted, `SELECT warp_invalidate(...) FROM dual` applies **at once**; after
+  uncommitted work it waits for the `COMMIT`. The `BEGIN ... END;` form always follows the client's
+  commit.
+- `'*'` means every table. A name without a schema matches the table in any schema. A string may hold a
+  comma-separated list. The query forms return how many of the named tables Warp caches (a name it does
+  not cache is also logged). With caching off it succeeds and returns 0.
+- It must be sent **through Warp** by the application; a procedure running inside the database cannot
+  call it. Firewall rules apply to it like any statement; it can only cause cache misses.
+
+*2. A comment on the statement*, read from the SQL as the client sent it:
+
+```sql
+CALL close_month() /* warp:invalidate(invoices, ledger) */
+UPDATE orders SET state = 'paid' WHERE id = 7 /* warp:invalidate(order_totals) */  -- a trigger writes it
+SELECT recalc_totals() /* warp:invalidate(order_totals) */
+```
+
+On a procedure call or block it replaces "everything" with the listed tables (plus any cached table the
+statement text itself names). On a write it adds tables. On a `SELECT` it marks the query as one that
+writes: never served from cache. `*` means everything, `none` means nothing cached changes. A comment
+starting `warp:` that is not a valid hint is an **error**, so a typo cannot silently leave stale rows.
+Some tools remove comments before sending. In a PL/SQL block, put it inside the block.
+
+*3. A map of your routines*, so applications need no change:
+
+```
+WARP_CACHE_PROCEDURE_TABLES="close_month=invoices,ledger; billing.recalc=order_totals; log_access=none; rebuild_all=*"
+```
+
+- Applies to `CALL`/`EXEC`, to a block made only of listed calls (`BEGIN a; b(:1); END;`), and to a
+  listed function appearing as `name(...)` anywhere in another statement. A block or batch containing
+  anything else still invalidates everything.
+- A name without a schema matches in any schema; the more specific entry wins.
+- A function written without parentheses (Oracle allows `SELECT my_fn FROM dual`) is not recognised; use
+  the comment hint for that statement.
+- SQL Server's catalog procedures (`sp_columns`, `sp_tables`, …), `DBMS_OUTPUT` and
+  `DBMS_APPLICATION_INFO` are listed as `none` out of the box; your own entry replaces that.
+- A setting that cannot be parsed stops Warp at startup. Changing it needs a restart.
+- PostgreSQL's JDBC driver turns `{call f()}` into `select * from f()` by default: list `f` here (or use
+  a hint), or set `escapeSyntaxCallMode=callIfNoReturn` so procedures are sent as `CALL`.
+
+All three work on the pgwire, mywire, mssqlwire and orawire front ends (verified live against a
+Postgres backend with each protocol's real JDBC driver, `CacheDeclaredInvalidationLiveTest`). They have
+**not** yet been run against real MySQL, SQL Server or Oracle backends, and Relay mode bypasses them
+along with the rest of the cache.
+
+**Known transaction issue on mywire, mssqlwire and orawire** (not cache-specific): with autocommit off,
+a `SELECT` that calls a writing function — and on SQL Server an `EXEC` — issued before any other write
+of the transaction is committed immediately, so a later `ROLLBACK` does not undo it. The cache is
+invalidated to match. pgwire is not affected.
 
 **`RowCache`** (`cluster/RowCache.java`) is one Ignite cache instance shared by dynamowire, mongowire,
 and `CacheStage`'s SQL fast path — not three separate caches. Keyed by physical table name + PK +
@@ -3566,7 +3638,7 @@ multi-AZ caveat) backs three independent caches, one per data shape:
 
 | Cache | Backs | Key | What it stores | Invalidated by |
 |---|---|---|---|---|
-| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | user/roles/attributes + tenant + backend + protocol + SQL + typed binds + per-table generation | full `ExecutionResult` (rows), via `ObjectOutputStream` | any write naming a `WARP_CACHE_TABLES` table, at commit inside a transaction (§8.2.1 *Correctness rules*) |
+| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | user/roles/attributes + tenant + backend + protocol + SQL + typed binds + per-table generation | full `ExecutionResult` (rows), via `ObjectOutputStream` | any write naming a `WARP_CACHE_TABLES` table, at commit inside a transaction, or declared with `warp_invalidate` / a hint / `WARP_CACHE_PROCEDURE_TABLES` (§8.2.1) |
 | `DynamoCache` | dynamowire | table + partition/sort key | the item's JSON | `PutItem`/`DeleteItem`/`UpdateItem` on that key |
 | `MongoCache` | mongowire | db + collection + `_id` | the `Document` object directly | `updateMany`/`deleteMany` on that `_id` |
 

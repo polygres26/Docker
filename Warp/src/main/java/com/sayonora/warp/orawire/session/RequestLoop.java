@@ -1,5 +1,6 @@
 package com.sayonora.warp.orawire.session;
 
+import com.sayonora.warp.cluster.CacheCommands;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.ColumnInfo;
 import com.sayonora.warp.core.DialectErrorMessages;
@@ -1395,7 +1396,8 @@ public final class RequestLoop {
                 && oracleConnection != null
                 && options.dualExecAuthority() == ServerOptions.DualExecAuthority.ORACLE
                 && request.sqlText != null
-                && request.bindParams.isEmpty()) {
+                && request.bindParams.isEmpty()
+                && !CacheCommands.isInvalidateCall(request.sqlText, SourceDialect.ORACLE)) {
             handleExecuteNative(request, w);
             return;
         }
@@ -1410,13 +1412,16 @@ public final class RequestLoop {
                     request.bindRows);
         }
 
-        if (isPlSqlBlock(request.sqlText)
+        // warp_invalidate, in whatever form (a PL/SQL block included), is answered by the pipeline.
+        boolean cacheCommand = CacheCommands.isInvalidateCall(request.sqlText, SourceDialect.ORACLE);
+
+        if (!cacheCommand && isPlSqlBlock(request.sqlText)
                 && oracleConnection == null
                 && tryHandleShimBuiltinCall(request, w, callNumber)) {
             return;
         }
 
-        if (isPlSqlBlock(request.sqlText)) {
+        if (!cacheCommand && isPlSqlBlock(request.sqlText)) {
             handlePlSqlExecute(request, w, callNumber);
             return;
         }
@@ -1446,7 +1451,7 @@ public final class RequestLoop {
         boolean authoritativeIsOracle = dual
                 && (bridgeMode || options.dualExecAuthority() == ServerOptions.DualExecAuthority.ORACLE);
 
-        boolean shadowEnabled = !bridgeMode && options.dualExecShadowEnabled();
+        boolean shadowEnabled = !bridgeMode && !cacheCommand && options.dualExecShadowEnabled();
         if (dual && shadowEnabled) {
             if (authoritativeIsOracle) {
                 executeShadow(pgConnection::get, DualTableRewriter.rewrite(request.sqlText), request);
@@ -1455,7 +1460,8 @@ public final class RequestLoop {
             }
         }
 
-        String primarySql = authoritativeIsOracle ? request.sqlText : DualTableRewriter.rewrite(request.sqlText);
+        String primarySql = authoritativeIsOracle || cacheCommand
+                ? request.sqlText : DualTableRewriter.rewrite(request.sqlText);
         Connection primaryConn = authoritativeIsOracle ? oracleConnection.get() : pgConnection.get();
 
         if (shadowEnabled) {
@@ -1485,7 +1491,9 @@ public final class RequestLoop {
         // Multiplexing (single plain backend only): a pure read outside an open write-transaction has nothing
         // to keep on the connection, so it runs in the same one-round-trip autocommit mode and lets it go.
         boolean canMultiplex = pgConnection.multiplexing() && !dual && replicaConnections.isEmpty() && xaTransaction == null;
-        boolean pureRead = canMultiplex && !transactionDirty
+        // (SELECT warp_invalidate(...) looks like a pure read, but it belongs to the client's transaction:
+        // committing on its behalf would invalidate before the client's own COMMIT.)
+        boolean pureRead = canMultiplex && !transactionDirty && !cacheCommand
                 && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText);
         boolean useNativeAutocommit = (wantsCommit || pureRead) && !dual && replicaConnections.isEmpty() && xaTransaction == null;
         // A real DML array-execute (the JDBC driver's PreparedStatement.addBatch()/executeBatch(), confirmed
@@ -1532,6 +1540,7 @@ public final class RequestLoop {
         // connection behind it is Postgres or a real Oracle: tell the result cache which, or the same SQL
         // text from an Oracle-backed and a Postgres-backed session would share one cache entry.
         reusablePipeline.sessionCache().setKeyScope(authoritativeIsOracle ? "oracle" : "");
+        boolean nothingUncommitted = cacheCommand && !transactionDirty && !reusablePipeline.sessionCache().hasPendingWrites();
         List<List<BindParam>> bindRowsToRun = request.bindRows.isEmpty() ? List.of(List.<BindParam>of()) : request.bindRows;
         for (List<BindParam> bindRow : bindRowsToRun) {
             List<Object> binds = orderedBindValues(bindRow, rewritten.placeholderToBindIndex());
@@ -1550,6 +1559,13 @@ public final class RequestLoop {
             }
             totalUpdateCount += result.updateCount();
         }
+        // An Oracle client never says on a query whether it is in autocommit. With nothing uncommitted there
+        // is nothing for SELECT warp_invalidate to wait for (and an autocommit client would never send the
+        // COMMIT), so it applies at once. After uncommitted work it waits for the COMMIT like any other.
+        boolean appliedAtOnce = nothingUncommitted && result.isQuery() && !wantsCommit;
+        if (appliedAtOnce) {
+            reusablePipeline.sessionCache().commit();
+        }
         if (canMultiplex) {
             // What the statement left on the physical connection decides whether it can go back to the pool.
             if (com.sayonora.warp.core.SessionStatePins.sessionStateReason(SourceDialect.ORACLE, request.sqlText) != null) {
@@ -1557,7 +1573,7 @@ public final class RequestLoop {
             }
             if (useNativeAutocommit) {
                 transactionDirty = false; // ran and committed on its own (also committed anything pending)
-            } else {
+            } else if (!appliedAtOnce) { // (that one never touched the connection)
                 transactionDirty = true;  // an implicit transaction is open on the connection: pinned
             }
             // Rows are fully materialised (openRows below), so nothing else needs the backend connection.
@@ -1570,6 +1586,9 @@ public final class RequestLoop {
             statementSignatures.put(openCursorId, new StatementSignature(request.sqlText, bindTypes));
         }
 
+        if (cacheCommand && result.isQuery() && wantsCommit && !useNativeAutocommit) {
+            commitAll(); // the client asked for this execute to commit, so the invalidation is due now
+        }
         if (result.isQuery()) {
             openColumns = toColumnMetadata(result.columns(), usedNativeOciExecuteFallback, request.sqlText);
             openRows = result.rows();
@@ -1966,12 +1985,21 @@ public final class RequestLoop {
                     outPosition = position;
                 }
             }
-            cs.execute();
+            // Run here, outside the pipeline's backend, but still shown to the result cache: the procedure
+            // may have changed tables it holds.
+            reusablePipeline.sessionCache().setKeyScope("oracle");
+            List<Object> inValues = bindParams.stream().map(b -> b.value).toList();
+            reusablePipeline.executeExternally(
+                    Statement.of(SourceDialect.ORACLE, request.sqlText, inValues, accessContext), cs::execute);
 
             Object outValue = outArg != null ? cs.getObject(outPosition) : null;
 
             if (wantsCommit(request)) {
-                oracle.commit();
+                try {
+                    oracle.commit();
+                } finally {
+                    reusablePipeline.sessionCache().commit();
+                }
             }
 
             if (outArg != null) {

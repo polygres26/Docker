@@ -1,6 +1,7 @@
 package com.sayonora.warp.mywire;
 
 import com.sayonora.warp.auth.CredentialStore;
+import com.sayonora.warp.cluster.CacheCommands;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.DialectErrorMessages;
 import com.sayonora.warp.core.ExecutionResult;
@@ -233,7 +234,9 @@ public final class MySqlWireSessionHandler implements Runnable {
         if (!(pendingBegin || implicitTransactions) || lease.inTransaction()) {
             return;
         }
-        if (lease.pinReason() == null && !lease.hasSettings() && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.MYSQL, sql)) {
+        // warp_invalidate reads like a plain SELECT but belongs to the transaction: it takes effect at COMMIT.
+        if (!CacheCommands.isInvalidateCall(sql, SourceDialect.MYSQL)
+                && lease.pinReason() == null && !lease.hasSettings() && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.MYSQL, sql)) {
             return; // nothing to keep on the connection yet
         }
         if (route.permitsDefault()) {
@@ -502,7 +505,11 @@ public final class MySqlWireSessionHandler implements Runnable {
     private void handlePrepare(OutputStream out, MySqlPacket packets, String sql) throws IOException {
         int paramCount = MySqlBinaryProtocol.countPlaceholders(sql);
         List<String> columnNames = List.of();
-        if (sql.stripLeading().regionMatches(true, 0, "SELECT", 0, 6) && route.permitsDefault()) {
+        // Warp answers SELECT warp_invalidate(...) itself; there is nothing to ask a backend.
+        String warpColumn = CacheCommands.resultColumn(sql, SourceDialect.MYSQL);
+        if (warpColumn != null) {
+            columnNames = List.of(warpColumn);
+        } else if (sql.stripLeading().regionMatches(true, 0, "SELECT", 0, 6) && route.permitsDefault()) {
             // Best-effort only: prepare-time column metadata is used purely to size
             // COM_STMT_PREPARE_OK's num_columns declaration, NOT held across PREPARE->EXECUTE --
             // EXECUTE re-runs the full statement against a fresh connection (same as plain

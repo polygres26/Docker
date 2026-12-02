@@ -1,8 +1,9 @@
 package com.sayonora.warp.cluster;
 
+import com.sayonora.warp.core.CacheDirective;
 import com.sayonora.warp.core.ExecutionResult;
+import com.sayonora.warp.core.ExternalCallAware;
 import com.sayonora.warp.core.PipelineChain;
-import com.sayonora.warp.core.PipelineStage;
 import com.sayonora.warp.core.SessionCacheContext;
 import com.sayonora.warp.core.Statement;
 import java.io.ByteArrayInputStream;
@@ -30,7 +31,7 @@ import org.apache.ignite.IgniteCache;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class CacheStage implements PipelineStage {
+public final class CacheStage implements ExternalCallAware {
 
     private static final Logger log = LoggerFactory.getLogger(CacheStage.class);
 
@@ -192,6 +193,9 @@ public final class CacheStage implements PipelineStage {
     // ANSWERED from the cache (never stored), unless it touches a table this session has written.
     private volatile boolean readsInTransactions;
 
+    // What stored procedures and functions write, as the operator declared it (WARP_CACHE_PROCEDURE_TABLES).
+    private volatile ProcedureTables procedureTables = ProcedureTables.parse(null);
+
     private final CacheStats stats = new CacheStats();
 
     public CacheStats stats() {
@@ -211,6 +215,10 @@ public final class CacheStage implements PipelineStage {
     /** See {@link #readsInTransactions}. {@code WARP_CACHE_READS_IN_TRANSACTIONS}. */
     public void setReadsInTransactions(boolean readsInTransactions) {
         this.readsInTransactions = readsInTransactions;
+    }
+
+    public void setProcedureTables(ProcedureTables procedureTables) {
+        this.procedureTables = procedureTables;
     }
 
     /** Live shape of the cache tiers for the admin API. Entry counts are cluster-wide primary entries. */
@@ -333,11 +341,13 @@ public final class CacheStage implements PipelineStage {
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
         CacheSql.Analysis analysis = CacheSql.analyze(statement.sqlText(), statement.sourceDialect());
-        return switch (analysis.kind()) {
-            case READ -> handleRead(statement, next, analysis.cacheable());
-            case WRITE, DDL, OPAQUE -> handleWrite(statement, next, analysis.kind());
-            case OTHER -> next.proceed(statement);
-        };
+        Writes writes = writesOf(statement, analysis.kind());
+        if (writes != null) {
+            return handleWrite(statement, next, writes);
+        }
+        return analysis.kind() == CacheSql.Kind.READ
+                ? handleRead(statement, next, analysis.cacheable())
+                : next.proceed(statement);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -768,24 +778,130 @@ public final class CacheStage implements PipelineStage {
     // writes
     // ------------------------------------------------------------------------------------------
 
-    private ExecutionResult handleWrite(Statement statement, PipelineChain next, CacheSql.Kind kind) throws SQLException {
+    /**
+     * What a statement changes, as far as can be told from its text and from what the client and the
+     * operator declared about it.
+     *
+     * @param kind WRITE or DDL: the tables the text names, plus {@code declared}. OPAQUE: {@code declared}
+     *      is the whole list, unless {@code everything}
+     */
+    private record Writes(CacheSql.Kind kind, boolean everything, Set<String> declared) {
+        static final Writes ANYTHING = new Writes(CacheSql.Kind.OPAQUE, true, Set.of());
+    }
+
+    /** @return {@code null} for a statement that changes nothing */
+    private Writes writesOf(Statement statement, CacheSql.Kind kind) {
+        CacheDirective directive = statement.cacheDirective();
+        // A front end may have turned a procedure call into a SELECT; it says so here.
+        String procedure = directive == null ? null : directive.procedureCall();
+        boolean hinted = directive != null && directive.hinted();
+        boolean opaque = kind == CacheSql.Kind.OPAQUE || procedure != null;
+        boolean namesTables = kind == CacheSql.Kind.WRITE || kind == CacheSql.Kind.DDL;
+        ProcedureTables routines = this.procedureTables;
+        if (!opaque && !hinted && !routines.mightMention(statement.sqlText())) {
+            return namesTables ? new Writes(kind, false, Set.of()) : null;
+        }
+        String code = ProcedureTables.code(statement.sqlText(), statement.sourceDialect());
+        ProcedureTables.Effect declared = routines.functionsMentioned(code);
+        if (hinted) {
+            declared = declared.plus(new ProcedureTables.Effect(directive.tables(), directive.everything()));
+        }
+        if (opaque) {
+            ProcedureTables.Effect covered = procedure != null ? routines.forCall(procedure) : routines.coverCalls(code);
+            // A stored procedure, an anonymous block, or text that could not be read: unless somebody has
+            // said what it writes, it may have written anything.
+            if (code == null || (covered == null && !hinted)) {
+                return Writes.ANYTHING;
+            }
+            if (covered != null) {
+                declared = declared.plus(covered);
+            }
+            if (declared.everything()) {
+                return Writes.ANYTHING;
+            }
+            Set<String> tables = new LinkedHashSet<>(declared.tables());
+            tables.addAll(mentionedTables(code));
+            return new Writes(CacheSql.Kind.OPAQUE, false, tables);
+        }
+        if (declared.everything()) {
+            return Writes.ANYTHING;
+        }
+        if (namesTables) {
+            return new Writes(kind, false, declared.tables());
+        }
+        // A SELECT (or anything else) that is declared to write: never cached, and invalidates what was declared.
+        return declared.tables().isEmpty() ? null : new Writes(CacheSql.Kind.OPAQUE, false, declared.tables());
+    }
+
+    /**
+     * {@code warp_invalidate(...)}: the client says these tables have changed. In a transaction it takes
+     * effect at COMMIT and is forgotten on ROLLBACK; outside one, at once.
+     *
+     * @return how many of the named tables Warp caches
+     */
+    int declareInvalidation(Statement statement, Set<String> tables, boolean everything) {
+        WritePlan plan = new WritePlan();
+        int cached = 0;
+        if (everything) {
+            plan.everything = true;
+            cached = cacheTableNames.size();
+        } else {
+            addDeclared(plan, tables);
+            plan.touched.addAll(plan.tables);
+            Set<String> known = new HashSet<>();
+            for (TablePattern tp : mentionPatterns) {
+                known.add(tp.bare());
+            }
+            for (String table : plan.tables) {
+                if (known.contains(table) || plan.rowCacheTables.contains(table)) {
+                    cached++;
+                } else {
+                    log.warn("warp_invalidate named '{}', which Warp does not cache (see WARP_CACHE_TABLES)", table);
+                }
+            }
+        }
+        SessionCacheContext session = statement.sessionCache();
+        if (session != null && session.deferWrites()) {
+            session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("warp_invalidate at commit"));
+        } else {
+            plan.apply("warp_invalidate");
+        }
+        return cached;
+    }
+
+    /** Every cached trace of each table goes: its query results, primary-key rows and shared rows. */
+    private void addDeclared(WritePlan plan, Set<String> tables) {
+        for (String table : tables) {
+            String normalized = normalizeTable(table);
+            String bare = bareTableName(normalized);
+            plan.tables.add(bare);
+            plan.pkPrecise.remove(bare);
+            int dot = normalized.indexOf('.');
+            String rows = rowCache == null ? null : rowCacheKeyFor(dot > 0 ? normalized.substring(0, dot) : null, bare);
+            if (rows != null) {
+                plan.rowCacheTables.add(rows);
+            }
+        }
+    }
+
+    private ExecutionResult handleWrite(Statement statement, PipelineChain next, Writes writes) throws SQLException {
         ExecutionResult result;
         try {
             result = next.proceed(statement);
         } catch (SQLException | RuntimeException e) {
             // A failed statement normally changed nothing, so it invalidates nothing (a duplicate-key
             // INSERT must not empty the cache). A failed CALL is different: it may have run half its body.
-            if (kind == CacheSql.Kind.OPAQUE) {
-                finishWrite(statement, kind);
+            if (writes.kind() == CacheSql.Kind.OPAQUE) {
+                finishWrite(statement, writes);
             }
             throw e;
         }
-        finishWrite(statement, kind);
+        finishWrite(statement, writes);
         return result;
     }
 
-    private void finishWrite(Statement statement, CacheSql.Kind kind) {
-        WritePlan plan = planFor(statement, kind);
+    private void finishWrite(Statement statement, Writes writes) {
+        WritePlan plan = planFor(statement, writes);
         SessionCacheContext session = statement.sessionCache();
         if (session == null || !session.deferWrites()) {
             plan.apply("write through Warp");
@@ -794,7 +910,7 @@ public final class CacheStage implements PipelineStage {
         // Not final until COMMIT, and not real at all after ROLLBACK. Nobody else can see it yet, so
         // their cached copies are still right; it is applied (or dropped) when the transaction ends.
         session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("commit through Warp"));
-        if (kind == CacheSql.Kind.DDL || kind == CacheSql.Kind.OPAQUE) {
+        if (writes.kind() == CacheSql.Kind.DDL || writes.kind() == CacheSql.Kind.OPAQUE) {
             session.possiblyCommitted("DDL or a procedure call");
         }
     }
@@ -843,12 +959,12 @@ public final class CacheStage implements PipelineStage {
         }
     }
 
-    private WritePlan planFor(Statement statement, CacheSql.Kind kind) {
+    private WritePlan planFor(Statement statement, Writes writes) {
         WritePlan plan = new WritePlan();
-        if (kind == CacheSql.Kind.OPAQUE) {
-            // A stored procedure, an anonymous block, or text that could not be read: it may have written
-            // anything, so everything goes. (An explicit list of tables is what makes this cheaper.)
-            plan.everything = true;
+        if (writes.kind() == CacheSql.Kind.OPAQUE) {
+            plan.everything = writes.everything();
+            addDeclared(plan, writes.declared());
+            plan.touched.addAll(plan.tables);
             return plan;
         }
         String sql = statement.sqlText();
@@ -872,6 +988,7 @@ public final class CacheStage implements PipelineStage {
                 plan.rowCacheTables.add(row.tableToClear());
             }
         }
+        addDeclared(plan, writes.declared());
         plan.touched.addAll(plan.tables);
         return plan;
     }

@@ -40,6 +40,17 @@ public final class BindVariableRewriter {
                 rewritten.append(oracleSql, start, i);
                 continue;
             }
+            // A colon inside a comment or a quoted identifier is not a bind: "-- due: 10:30",
+            // "/* warp:invalidate(orders) */", "Total:EUR".
+            if (c == '"' || (c == '-' && i + 1 < n && oracleSql.charAt(i + 1) == '-')
+                    || (c == '/' && i + 1 < n && oracleSql.charAt(i + 1) == '*')) {
+                String close = c == '"' ? "\"" : c == '-' ? "\n" : "*/";
+                int end = oracleSql.indexOf(close, i + (c == '"' ? 1 : 2));
+                end = end < 0 ? n : end + close.length();
+                rewritten.append(oracleSql, i, end);
+                i = end;
+                continue;
+            }
             if (c == ':') {
                 Matcher m = BIND_TOKEN.matcher(oracleSql).region(i, n);
                 if (m.lookingAt()) {
