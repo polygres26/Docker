@@ -48,4 +48,16 @@ class SplitInsertTest {
         assertNotNull(((InsertShardKey.Routed) InsertShardKey.analyze("INSERT INTO orders (id, customer_id) VALUES (1, 1), (2, 2)", "orders",
                 "customer_id", List.of())).split());
     }
+
+    @Test
+    void commentsStayOnThePiecesAndTheirContentsCountForNothing() throws SQLException {
+        var out = split("/* who? user@host:1 $1 */ INSERT /*+ hint */ INTO orders (id, customer_id) VALUES (?, ? /* key? */), (?, ?) "
+                + "/* returning? */", 10, 1, 11, 2);
+        assertEquals("/* who? user@host:1 $1 */ INSERT /*+ hint */ INTO orders (id, customer_id) VALUES (?, ? /* key? */) /* returning? */",
+                out.get("s1").sqlText().replace("  ", " "));
+        assertEquals(List.of(10, 1), out.get("s1").bindParams());
+        assertEquals("/* who? user@host:1 $1 */ INSERT /*+ hint */ INTO orders (id, customer_id) VALUES (?, ?) /* returning? */",
+                out.get("s2").sqlText().replace("  ", " "));
+        assertEquals(List.of(11, 2), out.get("s2").bindParams());
+    }
 }

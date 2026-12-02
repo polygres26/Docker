@@ -61,12 +61,18 @@ final class ScatterGatherOrderLimit {
     private static final Pattern NULLS_SUFFIX = Pattern.compile("(?i)\\s+NULLS\\s+(FIRST|LAST)\\s*$");
     private static final Pattern DIRECTION_SUFFIX = Pattern.compile("(?i)\\s+(ASC|DESC)\\s*$");
 
+    static Parsed parse(String sql) {
+        return parse(sql, SourceDialect.POSTGRES);
+    }
+
     /** Strips a trailing {@code LIMIT}/{@code OFFSET} (either order) and top-level {@code ORDER
      * BY} clause from {@code sql}, returning both the remaining SQL and what was parsed out. Safe
      * to call on SQL with none of these clauses -- returns the original SQL and an empty/null
-     * {@link Spec}. */
-    static Parsed parse(String sql) {
-        String s = sql.strip();
+     * {@link Spec}. Comments, read according to {@code dialect}, are not part of any clause: those
+     * ahead of the cut stay in the remaining SQL, those after it go with what is cut. */
+    static Parsed parse(String sql, SourceDialect dialect) {
+        // s is only ever cut at its end, so a length of s is a position in sql
+        String s = SqlKeywords.blankComments(sql, dialect).stripTrailing();
         if (s.endsWith(";")) {
             s = s.substring(0, s.length() - 1).stripTrailing();
         }
@@ -103,7 +109,7 @@ final class ScatterGatherOrderLimit {
         if (orderBy.isEmpty() && limit == null && offset == null) {
             return new Parsed(sql, Spec.NONE);
         }
-        return new Parsed(s, new Spec(orderBy, limit, offset));
+        return new Parsed(sql.substring(0, s.length()).strip(), new Spec(orderBy, limit, offset));
     }
 
     /** Sorts and truncates a fully-gathered (all shards, unsorted/untruncated) result according to

@@ -49,7 +49,16 @@ final class InsertShardKey {
     }
 
     static Result analyze(String sql, String table, String column, List<Object> binds) {
-        Scanner s = new Scanner(sql == null ? "" : sql);
+        return analyze(sql, table, column, binds, SourceDialect.POSTGRES);
+    }
+
+    /** @param dialect the dialect {@code sql} is written in, which decides what in it is a comment */
+    static Result analyze(String sql, String table, String column, List<Object> binds, SourceDialect dialect) {
+        // Everything is read from the text with its comments blanked; the pieces of a split INSERT are cut at the same positions from the
+        // text as written, so the shards still get its comments and hints.
+        String written = sql == null ? "" : sql;
+        String code = SqlKeywords.blankComments(written, dialect);
+        Scanner s = new Scanner(code);
         s.skipBlank();
         if (!s.keyword("INSERT")) {
             return new NotApplicable();
@@ -90,7 +99,7 @@ final class InsertShardKey {
             return new Unroutable("the column list does not include the shard key " + column);
         }
         List<String> values = new ArrayList<>();
-        String prefix = s.text().substring(0, s.position());
+        String prefix = written.substring(0, s.position());
         List<String> rowTexts = new ArrayList<>();
         List<Integer> bindStarts = new ArrayList<>();
         List<Integer> bindCounts = new ArrayList<>();
@@ -123,7 +132,7 @@ final class InsertShardKey {
                 }
             }
             lastRowEnd = s.position();
-            rowTexts.add(s.text().substring(rowStart, lastRowEnd));
+            rowTexts.add(written.substring(rowStart, lastRowEnd));
             bindStarts.add(rowBindsBefore);
             bindCounts.add(placeholders - rowBindsBefore);
             s.skipBlank();
@@ -133,12 +142,11 @@ final class InsertShardKey {
             }
             break;
         }
-        String suffix = s.text().substring(lastRowEnd);
+        String codeSuffix = code.substring(lastRowEnd);
         Split split = null;
-        String literalFree = withoutLiterals(sql);
-        if (!NON_POSITIONAL_BIND.matcher(literalFree).find() && countPlaceholders(suffix) == 0
-                && !RETURNING.matcher(withoutLiterals(suffix)).find()) {
-            split = new Split(prefix, rowTexts, bindStarts, bindCounts, suffix);
+        if (!NON_POSITIONAL_BIND.matcher(withoutLiterals(code)).find() && countPlaceholders(codeSuffix) == 0
+                && !RETURNING.matcher(withoutLiterals(codeSuffix)).find()) {
+            split = new Split(prefix, rowTexts, bindStarts, bindCounts, written.substring(lastRowEnd));
         }
         return new Routed(values, split);
     }
@@ -167,42 +175,6 @@ final class InsertShardKey {
         return dot < 0 ? name : name.substring(dot + 1);
     }
 
-    /** Removes {@code --} and block comments that sit outside string literals. */
-    private static String stripComments(String text) {
-        StringBuilder out = new StringBuilder();
-        int i = 0;
-        while (i < text.length()) {
-            char c = text.charAt(i);
-            if (c == '\'') {
-                int j = i + 1;
-                while (j < text.length()) {
-                    if (text.charAt(j) == '\'') {
-                        if (j + 1 < text.length() && text.charAt(j + 1) == '\'') {
-                            j += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    j++;
-                }
-                out.append(text, i, Math.min(j + 1, text.length()));
-                i = j + 1;
-            } else if (c == '-' && i + 1 < text.length() && text.charAt(i + 1) == '-') {
-                while (i < text.length() && text.charAt(i) != '\n') {
-                    i++;
-                }
-            } else if (c == '/' && i + 1 < text.length() && text.charAt(i + 1) == '*') {
-                int end = text.indexOf("*/", i + 2);
-                i = end < 0 ? text.length() : end + 2;
-                out.append(' ');
-            } else {
-                out.append(c);
-                i++;
-            }
-        }
-        return out.toString();
-    }
-
     private static int countPlaceholders(String expr) {
         int n = 0;
         Scanner s = new Scanner(expr);
@@ -222,7 +194,7 @@ final class InsertShardKey {
 
     /** @return {value, null} or {null, reason} */
     private static Object[] decode(String raw, int placeholderOrdinal, List<Object> binds) {
-        String e = stripComments(raw).strip();
+        String e = raw.strip();
         if (e.matches("-?\\d+(\\.\\d+)?")) {
             return new Object[] {e, null};
         }
@@ -270,10 +242,6 @@ final class InsertShardKey {
 
         Scanner(String text) {
             this.t = text;
-        }
-
-        String text() {
-            return t;
         }
 
         int position() {

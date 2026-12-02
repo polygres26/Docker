@@ -152,4 +152,16 @@ class ScatterGatherAggregateMergeTest {
                 () -> ScatterGatherAggregateMerge.plan("SELECT STRING_AGG(name, ',') FROM orders"));
         assertTrue(e.getMessage().contains("STRING_AGG"));
     }
+
+    @Test
+    void anAggregateBehindCommentsIsStillPlannedAndTheCommentsStayInFront() throws SQLException {
+        ScatterGatherAggregateMerge.Plan plan = ScatterGatherAggregateMerge.plan(
+                "/* from, count( */ SELECT /*+ hint */ COUNT(*) /* n */ -- from x\nFROM orders -- all");
+        assertEquals("/* from, count( */ SELECT /*+ hint */ COUNT(*) AS agg_0 FROM orders -- all", plan.rewrittenSql());
+        assertNull(ScatterGatherAggregateMerge.plan("-- count(*)\nSELECT id FROM orders"));
+        assertEquals("# app\nSELECT SUM(total) AS agg_0 FROM orders",
+                ScatterGatherAggregateMerge.plan("# app\nSELECT SUM(total) FROM orders", SourceDialect.MYSQL).rewrittenSql());
+        assertEquals("SELECT COUNT(*) AS agg_0 FROM orders",
+                ScatterGatherAggregateMerge.plan("SELECT COUNT(*) FROM orders -- x\nLIMIT 1").rewrittenSql());
+    }
 }

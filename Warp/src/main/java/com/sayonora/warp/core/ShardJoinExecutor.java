@@ -131,7 +131,7 @@ final class ShardJoinExecutor {
 
     static ExecutionResult execute(BackendRegistry registry, List<String> shardNames, String schemaName,
             Statement statement, StatisticsStore statisticsStore, SqlPlanStore planStore) throws SQLException {
-        Set<String> tables = distinctShardTables(schemaName, statement.sqlText());
+        Set<String> tables = distinctShardTables(schemaName, SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect()));
         return execute(registry, shardNames, tables, table -> schemaName + "." + table, schemaName,
                 statement, statisticsStore, planStore);
     }
@@ -160,12 +160,14 @@ final class ShardJoinExecutor {
         // failed: Encountered \";\" ...") -- the exact same gap Omnigate's FederationStage already
         // documented and worked around (its own stripTrailingSemicolon), hit here independently
         // since this class doesn't share code with it.
-        String sql = stripTrailingSemicolon(statement.sqlText());
+        // Comments are blanked: Calcite's parser does not read them the way every client's database does (nested block comments, MySQL's
+        // "#"), and a table named in one is not a table of the query.
+        String sql = stripTrailingSemicolon(SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect()));
         // Kept around ONLY for plan-history display -- semi-join pushdown below may reassign `sql`
         // itself to an internally-rewritten form (a probe-side table reference wrapped in a filter
         // subquery); the client's own original statement text is what should show up in
         // SqlPlanStore, not that rewriting.
-        String originalSql = sql;
+        String originalSql = stripTrailingSemicolon(statement.sqlText());
         // Real bug, found live via the plan-history feature itself: "lex=JAVA" quotes identifiers
         // with backticks, not the double-quotes this class's own UNION-rewrite generates
         // (`"__warp_shardN"`) -- the Frameworks Planner above still parsed fine (its own
