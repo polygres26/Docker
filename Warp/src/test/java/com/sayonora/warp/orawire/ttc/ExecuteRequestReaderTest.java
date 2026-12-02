@@ -147,6 +147,48 @@ class ExecuteRequestReaderTest {
                 "SQL text must round-trip exactly when a real redundant length-prefix byte precedes it");
     }
 
+    /** A statement that begins with a comment does not begin with a keyword, which used to defeat the choice between the two read windows:
+     * python-oracledb's came out shifted by its length byte, the rest of the message was misaligned, and the client hung. */
+    @Test
+    void aCommentedStatementWithARedundantLengthPrefixByteIsReadCorrectly() {
+        for (String sql : java.util.List.of(
+                "/* app */ UPDATE t SET name = 'u' WHERE id <= 3",
+                "/* app */ DELETE FROM t\nWHERE id = 10",
+                "-- app\nDELETE FROM t WHERE id = 10",
+                "  /* a */\n-- b\n/* c */ INSERT INTO t (id) VALUES (1)",
+                "/* delete t */ SELECT 1 FROM dual",
+                ofLength(45, "-- app\nDELETE FROM t WHERE id = 1"),
+                ofLength(47, "/* app */ DELETE FROM t WHERE id = 1"))) {
+            ExecuteRequest request = ExecuteRequestReader.read(new TtcReader(buildExecuteRequestPayload(sql, true)));
+
+            assertEquals(sql, request.sqlText);
+        }
+    }
+
+    /** Same statements from a client that sends no length byte, including the lengths that equal the statement's own first character
+     * ('-' is 45, '/' is 47, a space 32, a newline 10), where that first character looks like a length byte. */
+    @Test
+    void aCommentedStatementWithoutARedundantLengthPrefixByteIsReadCorrectly() {
+        for (String sql : java.util.List.of(
+                "/* app */ UPDATE t SET name = 'u' WHERE id <= 3",
+                "-- app\nDELETE FROM t WHERE id = 10",
+                ofLength(45, "-- app\nDELETE FROM t WHERE id = 1"),
+                ofLength(45, "---\n-- app\nDELETE FROM t WHERE id = 1"),
+                ofLength(47, "/* app */ DELETE FROM t WHERE id = 1"),
+                ofLength(32, " /**/DELETE FROM t"),
+                ofLength(10, "\nCOMMIT"))) {
+            ExecuteRequest request = ExecuteRequestReader.read(new TtcReader(buildExecuteRequestPayload(sql, false)));
+
+            assertEquals(sql, request.sqlText);
+        }
+    }
+
+    /** {@code sql} padded with trailing digits to exactly {@code length} bytes. */
+    private static String ofLength(int length, String sql) {
+        assertTrue(sql.length() <= length, "fixture is already longer than " + length);
+        return sql + "0".repeat(length - sql.length());
+    }
+
     /** Builds a "CREATE TABLE ..." statement padded to exactly 67 bytes -- 'C' is ASCII 67, the
      * exact collision that broke this live. */
     private static String buildCollidingStatement() {
