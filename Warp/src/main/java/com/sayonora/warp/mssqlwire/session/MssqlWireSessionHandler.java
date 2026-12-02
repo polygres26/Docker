@@ -378,9 +378,8 @@ public final class MssqlWireSessionHandler implements Runnable {
         return new HandshakeStreams(in, out);
     }
 
-    private static final Pattern SET_STATEMENT = Pattern.compile("^\\s*set\\s+", Pattern.CASE_INSENSITIVE);
     // "USE <db>" -- pymssql (database=...) and many T-SQL tools send it right after login. The one backend
-    // database is fixed by Warp's own configuration, so switching is a no-op acknowledged like SET.
+    // database is fixed by Warp's own configuration, so switching is a no-op that is only acknowledged.
     private static final Pattern IMPLICIT_TRANSACTIONS_SWITCH = Pattern.compile("IMPLICIT_TRANSACTIONS\\s+(ON|OFF)\\b");
     private static final Pattern USE_DATABASE = Pattern.compile(
             "^\\s*use\\s+(?:\\[[^\\]]+\\]|\"[^\"]+\"|\\w+)\\s*;?\\s*$", Pattern.CASE_INSENSITIVE);
@@ -394,9 +393,9 @@ public final class MssqlWireSessionHandler implements Runnable {
     // pooling elsewhere in this codebase), so these batches are pure client-side bookkeeping with
     // nothing for the backend to actually do -- sending them through would either hit a syntax
     // error (Postgres doesn't understand T-SQL's IF/TRAN grammar) or, worse, silently execute
-    // unrelated SQL if a translation happened to produce something parseable. No-op them the same
-    // way SET_STATEMENT already is. Found live via MssqlJdbcIntegrationTest -- a real driver, not
-    // a hand-constructed test payload, is what surfaced this.
+    // unrelated SQL if a translation happened to produce something parseable. Warp acts on them
+    // itself instead. Found live via MssqlJdbcIntegrationTest -- a real driver, not a hand-constructed
+    // test payload, is what surfaced this.
     // NOT anchored to the start of the batch: confirmed live (WARP_DEBUG_MSSQL_SQL) that
     // mssql-jdbc's Connection#setAutoCommit(true) sends these concatenated in ONE batch --
     // "set implicit_transactions off IF @@TRANCOUNT > 0 COMMIT TRAN" -- so an anchored "must be
@@ -605,7 +604,8 @@ public final class MssqlWireSessionHandler implements Runnable {
     // faithfully, so it's handled per-statement instead -- narrower than the real feature (a
     // FMTONLY ON with no matching OFF anywhere in the SAME batch, which is exactly what
     // SQLServerBulkCopy sends and the only shape found live), but correctly covers the one real
-    // client behavior this project has actually observed.
+    // client behavior this project has actually observed. This pattern serves native mode; in
+    // translated mode TsqlSetBatch reads the statement.
     private static final Pattern FMTONLY_ON = Pattern.compile(
             "(?is)^\\s*SET\\s+FMTONLY\\s+ON\\s+(.*?)\\s*(?:;\\s*SET\\s+FMTONLY\\s+OFF\\s*;?)?\\s*$");
 
@@ -739,15 +739,39 @@ public final class MssqlWireSessionHandler implements Runnable {
             packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, body.toByteArray());
             return;
         }
-        Matcher fmtOnly = FMTONLY_ON.matcher(sql);
-        if (fmtOnly.matches()) {
-            // Metadata-only: wrap the real query so Postgres itself never returns any rows (no
-            // separate "describe without executing" primitive exists over a plain JDBC
-            // PreparedStatement/ResultSetMetaData path here), while still getting the query's real
-            // column shape back -- exactly what FMTONLY ON is for.
-            sql = "SELECT * FROM (" + fmtOnly.group(1) + ") AS warp_fmtonly_probe WHERE 1 = 0";
-        }
-        if (!options.mssqlwireNativeBackend()) {
+        boolean mayControlTransaction = false;
+        if (options.mssqlwireNativeBackend()) {
+            Matcher fmtOnly = FMTONLY_ON.matcher(sql);
+            if (fmtOnly.matches()) {
+                // Metadata-only: wrap the real query so the backend never returns any rows (no separate
+                // "describe without executing" primitive exists over a plain JDBC PreparedStatement/
+                // ResultSetMetaData path here), while still getting the query's real column shape back --
+                // exactly what FMTONLY ON is for.
+                sql = "SELECT * FROM (" + fmtOnly.group(1) + ") AS warp_fmtonly_probe WHERE 1 = 0";
+            }
+        } else {
+            // A T-SQL SET means nothing to the translated backend: drop the settings Warp may ignore, run what
+            // is left (SET FMTONLY ON's query is only described), or refuse the batch. In native mode SET is
+            // real and reaches the SQL Server backend untouched.
+            TsqlSetBatch set = TsqlSetBatch.analyze(sql);
+            if (set.kind() == TsqlSetBatch.Kind.REFUSE) {
+                failedStatementLog.record(SourceDialect.SQL_SERVER, sql,
+                        FailedStatementLog.FailureType.UNTRANSLATABLE, null, null, set.refusal());
+                packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, TdsTokens.errorMessage(50000, set.refusal()));
+                return;
+            }
+            if (set.implicitTransactions() != null) {
+                implicitTransactions = set.implicitTransactions();
+            }
+            if (set.kind() == TsqlSetBatch.Kind.SETTINGS_ONLY) {
+                writeAcknowledgement(out, packets);
+                return;
+            }
+            sql = set.sql();
+            bindParams = set.remainingBinds(bindParams);
+            // In a RUN or DESCRIBE batch no transaction statement is left; words in a literal or comment are not one.
+            mayControlTransaction = set.kind() == TsqlSetBatch.Kind.NOT_SET
+                    || set.kind() == TsqlSetBatch.Kind.TRANSACTION;
             // EXEC warp_invalidate is answered by Warp itself, as written.
             String execRewrite = CacheCommands.isInvalidateCall(sql, SourceDialect.SQL_SERVER)
                     ? null : rewriteExecCallToFunctionCall(sql);
@@ -757,10 +781,8 @@ public final class MssqlWireSessionHandler implements Runnable {
                 sql = execRewrite;
             }
             try {
-                if (handleTransactionControl(sql)) {
-                    ByteArrayOutputStream body = new ByteArrayOutputStream();
-                    TdsTokens.writeDone(body, TdsTokens.doneFinalStatus(), 0, 0);
-                    packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, body.toByteArray());
+                if (mayControlTransaction && handleTransactionControl(sql)) {
+                    writeAcknowledgement(out, packets);
                     return;
                 }
             } catch (SQLException e) {
@@ -771,7 +793,7 @@ public final class MssqlWireSessionHandler implements Runnable {
             }
         }
         // USE <db> re-resolves the connect-time route (a strict-mode rejection is error 4060 and leaves the
-        // current route unchanged). Outside native mode it is then acknowledged like SET; in native mode it
+        // current route unchanged). Outside native mode it is then only acknowledged; in native mode it
         // still falls through and runs against the real backend.
         if (USE_DATABASE.matcher(sql).matches()) {
             if (backendRegistry != null) {
@@ -786,14 +808,8 @@ public final class MssqlWireSessionHandler implements Runnable {
                 route = next;
             }
         }
-        // A no-op against the (fake, dialect-translated) Postgres backend -- in native mode a SET
-        // statement means something real against the real SQL Server backend and must actually
-        // run, not be silently swallowed.
-        if (!options.mssqlwireNativeBackend()
-                && (SET_STATEMENT.matcher(sql).find() || USE_DATABASE.matcher(sql).matches())) {
-            ByteArrayOutputStream body = new ByteArrayOutputStream();
-            TdsTokens.writeDone(body, TdsTokens.doneFinalStatus(), 0, 0);
-            packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, body.toByteArray());
+        if (!options.mssqlwireNativeBackend() && USE_DATABASE.matcher(sql).matches()) {
+            writeAcknowledgement(out, packets);
             return;
         }
 
@@ -902,6 +918,13 @@ public final class MssqlWireSessionHandler implements Runnable {
             packets.writeMessage(out, TdsPacketType.TABULAR_RESULT,
                     TdsTokens.errorMessage(nativeError, clientMessage));
         }
+    }
+
+    /** Success for a batch with nothing to send to a backend. */
+    private static void writeAcknowledgement(OutputStream out, TdsPacket packets) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        TdsTokens.writeDone(body, TdsTokens.doneFinalStatus(), 0, 0);
+        packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, body.toByteArray());
     }
 
     private static void writeFinalDone(ByteArrayOutputStream body, boolean viaRpc, int curCmd, long rowCount) {

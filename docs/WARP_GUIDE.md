@@ -3169,6 +3169,17 @@ Notes:
   the statement: a write hidden behind a view, an operator, a cast, a function written without parentheses, or a
   user function that shares a built-in's name and is called without a schema is not detected and, as the first
   statement of a transaction, is committed at once.
+* **T-SQL `SET` when Warp translates** (mssqlwire, `emulate` mode). Warp does not apply T-SQL settings to the
+  backend. Settings it may ignore (`NOCOUNT`, the `ANSI_*` options, `XACT_ABORT`, `TEXTSIZE`, `LOCK_TIMEOUT`,
+  `TRANSACTION ISOLATION LEVEL`, `DATEFORMAT`, `LANGUAGE`, ...) are dropped: a batch made only of them is
+  acknowledged, and in `SET NOCOUNT ON; INSERT ...` the rest runs. `IMPLICIT_TRANSACTIONS` is applied by Warp itself,
+  and the single query under `SET FMTONLY ON` is described without returning rows. The whole batch is refused (error
+  50000, nothing runs) for `NOEXEC`, `PARSEONLY` or `SHOWPLAN_*` switched `ON`, for `SET ROWCOUNT n` followed by other
+  statements, for `SET @variable` and any `SET` Warp does not know, and when transaction statements share such a
+  batch with other statements. Settings are recognised at the start of a batch and after a semicolon. A batch that is
+  only `SET ROWCOUNT n` or `SET FMTONLY ON` is still acknowledged and has no effect on later batches (JDBC
+  `setMaxRows` sends the former), and ignoring `DATEFORMAT`, `LANGUAGE`, `ANSI_NULLS` or an isolation level can change
+  what later statements mean. Bridge and Relay modes send `SET` to the real SQL Server.
 * **Functions that write, on orawire** (`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`, default `false`). The Oracle JDBC thin
   driver sends the same bytes for a query whether the client's autocommit is on or off, so Warp cannot tell which the
   client wants. By default a `SELECT` that is the first statement of a transaction runs in autocommit, so what its
