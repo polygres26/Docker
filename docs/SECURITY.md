@@ -154,7 +154,11 @@ comments:
 
 1. **Client-facing SQL/gRPC TLS** — [`server/TlsSupport.java:18-32`](../Warp/src/main/java/com/sayonora/warp/server/TlsSupport.java),
    covers gRPC/orawire/pgwire/mywire/mssqlwire.
-2. **Ignite/cache-cluster peer TLS** — [`cluster/WarpCluster.java:192-197`](../Warp/src/main/java/com/sayonora/warp/cluster/WarpCluster.java).
+2. **Ignite/cache-cluster peer TLS** — [`cluster/WarpCluster.java`](../Warp/src/main/java/com/sayonora/warp/cluster/WarpCluster.java)
+   (`configureTlsIfKeystoreSet`). **Off unless `WARP_TLS_KEYSTORE` is set**, and then the cluster's
+   discovery and communication ports accept anyone who can reach them, so they must be firewalled either
+   way: [`WARP_GUIDE.md`](WARP_GUIDE.md#cache-network-ports-firewall-them). Ignite's thin client and REST
+   connectors are switched off, and an unclustered instance's cache listens on loopback only.
 3. **Query-execution peer gRPC mTLS** (the parallel-join remote-partition RPC) —
    [`grpc/WarpPeerGrpcServer.java:16-60`](../Warp/src/main/java/com/sayonora/warp/grpc/WarpPeerGrpcServer.java):
    TLS-only, no plaintext fallback, `ClientAuth.REQUIRE`. A separate keystore/env-var pair from
@@ -174,6 +178,7 @@ gap for a project claiming enterprise readiness and is the first concrete item i
 | Surface | Default when unconfigured | Fail behavior |
 |---|---|---|
 | `ClientAcl` (network) | Open (allow all) | Deny-by-default only once a rule exists |
+| Cache cluster ports (`WARP_CLUSTER_ENABLED=true`) | **Any node may join** if `WARP_TLS_KEYSTORE` unset (`ClientAcl` does not cover them) | — |
 | pgwire/mongowire/AWS-family credential check | N/A — credential always required when configured | Rejects on mismatch |
 | AWS SigV4 | **Unsigned requests accepted** if `WARP_AWS_IAM_CREDENTIALS` unset | — |
 | OAuth/OIDC (`AccessContextResolver`) | Anonymous accepted if `WARP_OAUTH_ISSUER` unset | — |

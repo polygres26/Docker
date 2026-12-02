@@ -1,6 +1,7 @@
 package com.sayonora.warp.cluster;
 
 import com.sayonora.warp.server.TlsSupport;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -18,6 +19,8 @@ import org.apache.ignite.cache.affinity.rendezvous.ClusterNodeAttributeAffinityB
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.spi.communication.CommunicationSpi;
+import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.spi.discovery.DiscoverySpi;
 import org.apache.ignite.spi.discovery.isolated.IsolatedDiscoverySpi;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
@@ -60,16 +63,21 @@ public final class WarpCluster {
         }
         TcpDiscoverySpi discoverySpi = new TcpDiscoverySpi();
         discoverySpi.setIpFinder(buildIpFinderFromEnv());
-        return start(discoverySpi, discoveryDescriptionForLogging());
+        // Both listen on every interface, as peers must reach them. Neither asks who is connecting unless
+        // WARP_TLS_KEYSTORE is set, so a clustered deployment has to firewall them (docs/WARP_GUIDE.md 4.6).
+        return start(discoverySpi, new TcpCommunicationSpi(), discoveryDescriptionForLogging());
     }
 
     /**
      * The embedded node behind the caches of an instance that is not clustered. It joins no other node and no
      * node can join it. Looking for peers, even on loopback only, merges every Warp on the host into one grid,
      * and cache keys do not name the backend's address: one instance would answer from another's database.
+     * With no peers to talk to, its communication listener is bound to loopback.
      */
     public static WarpCluster startSingleNodeForCacheOnly() {
-        return start(new IsolatedDiscoverySpi(), "none (single-node cache-only mode)");
+        TcpCommunicationSpi loopbackOnly = new TcpCommunicationSpi();
+        loopbackOnly.setLocalAddress(InetAddress.getLoopbackAddress().getHostAddress());
+        return start(new IsolatedDiscoverySpi(), loopbackOnly, "none (single-node cache-only mode)");
     }
 
     private static String discoveryDescriptionForLogging() {
@@ -161,11 +169,18 @@ public final class WarpCluster {
         return value;
     }
 
-    private static WarpCluster start(DiscoverySpi discoverySpi, String discoveryDescription) {
+    private static WarpCluster start(DiscoverySpi discoverySpi, CommunicationSpi<?> communicationSpi,
+            String discoveryDescription) {
         IgniteConfiguration cfg = new IgniteConfiguration();
         cfg.setIgniteInstanceName("warp");
         cfg.setDiscoverySpi(discoverySpi);
-        
+        cfg.setCommunicationSpi(communicationSpi);
+        // Ignite opens both of these unless told not to: the thin client / JDBC / ODBC connector (10800) and
+        // the REST connector (11211). They ask for no credentials and serve what is cached, which is query
+        // results. Warp only uses Ignite from inside this JVM.
+        cfg.setClientConnectorConfiguration(null);
+        cfg.setConnectorConfiguration(null);
+
         cfg.setClientMode(false);
 
         String az = System.getenv("WARP_AVAILABILITY_ZONE");
