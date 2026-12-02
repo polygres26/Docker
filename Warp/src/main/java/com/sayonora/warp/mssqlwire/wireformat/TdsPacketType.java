@@ -29,6 +29,10 @@ public final class TdsPacketType {
     
     public static final byte STATUS_EOM = 0x01;
 
+    public static final byte STATUS_RESET_CONNECTION = 0x08;
+
+    public static final byte STATUS_RESET_SKIP_TRANSACTION = 0x10;
+
     private TdsPacketType() {
     }
 }

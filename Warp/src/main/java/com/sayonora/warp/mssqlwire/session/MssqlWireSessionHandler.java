@@ -527,6 +527,9 @@ public final class MssqlWireSessionHandler implements Runnable {
     private void queryLoop(DataInputStream in, OutputStream out, TdsPacket packets) throws IOException {
         while (true) {
             TdsPacket.Message msg = packets.readMessage(in);
+            if (nativeSession != null && msg.resetsConnection()) {
+                nativeSession.reset(msg.resetKeepsTransaction()); // what the session left on the backend goes now
+            }
             switch (msg.type()) {
                 case TdsPacketType.SQL_BATCH -> {
                     String sql = SqlBatchReader.readSqlText(msg.payload());
@@ -887,7 +890,7 @@ public final class MssqlWireSessionHandler implements Runnable {
                     // are registered at once (a real bug, found live) -- so that one case pins
                     // targetBackend explicitly to its own reserved dual-port name instead of
                     // relying on the fallback at all.
-                    result = executeNative(pinDualPortTarget(statement), sql, calledProcedure);
+                    result = executeNative(pinDualPortTarget(statement), sql, calledProcedure, !viaRpc);
                 } else {
                     // The connection comes from this session's lease (bound to terminalExecutor): borrowed by
                     // the executor at the moment the statement really needs the backend, kept while the
@@ -979,11 +982,14 @@ public final class MssqlWireSessionHandler implements Runnable {
         return true;
     }
 
-    private ExecutionResult executeNative(Statement statement, String sql, String calledProcedure) throws SQLException {
+    /** @param ownBatch the client sent {@code sql} as a SQL batch, not as an RPC */
+    private ExecutionResult executeNative(Statement statement, String sql, String calledProcedure, boolean ownBatch)
+            throws SQLException {
         if (!onNativeBackend()) {
             ensurePhysicalTransaction(sql, calledProcedure);
             return pipeline.execute(statement);
         }
+        nativeSession.before(sql, ownBatch);
         if (MssqlNativeTransactions.setsIsolationLevel(sql)) {
             nativeSession.keepForSession("SET TRANSACTION ISOLATION LEVEL");
         }

@@ -48,6 +48,8 @@ public final class SessionCacheContext {
     private volatile boolean explicitTransaction;
     private volatile boolean implicitTransactions;
     private volatile String keyScope = "";
+    private volatile boolean privateBackendState;
+    private volatile boolean privateStatement;
 
     public SessionCacheContext() {
     }
@@ -176,6 +178,24 @@ public final class SessionCacheContext {
             }
         }
         return false;
+    }
+
+    // ---- backend state only this session has ----
+
+    /** From now on the session's connection carries something no other has (another database, session variables,
+     * temporary tables): the same SQL can mean something else for it, so it is neither answered from the cache nor
+     * allowed to fill it. Never undone. */
+    public void holdPrivateBackendState() {
+        privateBackendState = true;
+    }
+
+    /** The same, for the statement about to run only (it reads or may be changing such state). */
+    public void setPrivateStatement(boolean privateStatement) {
+        this.privateStatement = privateStatement;
+    }
+
+    public boolean privateBackendState() {
+        return privateBackendState || privateStatement;
     }
 
     // ---- which backend the session really talks to ----

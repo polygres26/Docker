@@ -1,7 +1,10 @@
 package com.sayonora.warp.core;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,6 +20,12 @@ import org.slf4j.LoggerFactory;
  *
  * <p>The session's {@link RoutingBackendExecutor} is told when a transaction begins and ends, so that the result cache
  * holds invalidations back until the commit and statements routed to other backends join the same transaction.
+ *
+ * <p>Statements that leave something else on the connection (another database, session variables, {@code SET} options,
+ * temporary tables, table locks) make the session keep it too, for good: nothing can say that all of it is gone again.
+ * Such a connection never returns to the pool; it is dropped when the session ends, and what was on it with it. What
+ * leaves something is read from the statement ({@link NativeSessionEffects}) and, where the server reports it, from the
+ * server ({@link Engine#watch}). Call {@link #before} ahead of a statement run through the pipeline for this.
  *
  * <p>Not thread-safe: one instance belongs to one session thread.
  */
@@ -44,6 +53,51 @@ public final class NativeBackendSession implements AutoCloseable {
         default boolean mayChangeState(String sql) {
             return true;
         }
+
+        /** What running {@code sql} may leave on the connection, or null if its text shows nothing. */
+        default NativeSessionEffects.Effect effectOf(String sql) {
+            return null;
+        }
+
+        /** True if {@code sql} leaves nothing behind but still has to run on the session's own connection. */
+        default boolean needsOwnConnection(String sql) {
+            return false;
+        }
+
+        /** True if a statement with an effect, sent by the client as a batch of its own, has to be run through a plain
+         * {@code Statement} for the effect to last. */
+        default boolean runsEffectsAsBatch() {
+            return false;
+        }
+
+        /** The session has just borrowed {@code connection}. */
+        default void borrowed(Connection connection) throws SQLException {
+        }
+
+        /** A statement of the client's is about to run on the session's connection. */
+        default void beforeStatement(Connection connection, String sql) throws SQLException {
+        }
+
+        /** Starts listening for what the server reports about the next statements, or null if it reports nothing. */
+        default Watch watch(Connection connection) throws SQLException {
+            return null;
+        }
+
+        /** The statement succeeded. */
+        default void ran(String sql, ExecutionResult result) {
+        }
+
+        /** The session is about to hand {@code connection} back to the pool. */
+        default void releasing(Connection connection) throws SQLException {
+        }
+    }
+
+    /** What the server reported about the statements run since {@link Engine#watch}. */
+    public interface Watch extends AutoCloseable {
+        boolean stateLeft();
+
+        @Override
+        void close();
     }
 
     /** How the statement just run bears on the transaction. */
@@ -59,7 +113,18 @@ public final class NativeBackendSession implements AutoCloseable {
     private final JdbcBackendExecutor executor = new JdbcBackendExecutor(null);
     private String poolKey;
     private boolean sessionState;
+    /** The kept state can change what a statement means or answers, so the shared result cache is not for this session. */
+    private boolean ownAnswers;
     private boolean lost;
+
+    // the statement between before() and after()
+    private boolean needsOwnConnection;
+    private NativeSessionEffects.Effect effect;
+    private boolean asBatch;
+    private boolean parameterized;
+    private boolean reached;
+    private List<Object> probed;
+    private Watch watch;
 
     public NativeBackendSession(BackendRegistry registry, String backendName, Engine engine, RoutingBackendExecutor routing) {
         this.registry = registry;
@@ -81,6 +146,17 @@ public final class NativeBackendSession implements AutoCloseable {
         }
         Connection connection = target.open();
         poolKey = target.poolKey();
+        try {
+            engine.borrowed(connection);
+        } catch (SQLException | RuntimeException e) {
+            BackendConnectionPools.evict(poolKey, connection);
+            try {
+                connection.close();
+            } catch (SQLException ignored) {
+                // already evicted
+            }
+            throw e;
+        }
         return connection;
     }
 
@@ -88,8 +164,40 @@ public final class NativeBackendSession implements AutoCloseable {
         return backendName;
     }
 
+    /**
+     * Call before running a statement of the client's through the pipeline, and {@link #after} once it is done.
+     *
+     * @param ownBatch the client sent {@code sql} as a batch of its own, not as a prepared statement or procedure call
+     */
+    public void before(String sql, boolean ownBatch) {
+        endStatement();
+        effect = engine.effectOf(sql);
+        needsOwnConnection = effect != null || engine.needsOwnConnection(sql);
+        asBatch = ownBatch && effect != null && engine.runsEffectsAsBatch();
+        SessionCacheContext cache = routing.sessionCache();
+        if (cache != null) {
+            cache.setPrivateStatement(effect != null && !effect.transactionOnly()
+                    || effect == null && needsOwnConnection);
+        }
+    }
+
     ExecutionResult execute(Statement statement) throws SQLException {
-        return executor.execute(statement);
+        Connection connection = lease.acquire();
+        String sql = statement.sqlText();
+        engine.beforeStatement(connection, sql);
+        if (!reached) {
+            if (effect != null && effect.probe() != null && !keptAs(effect)) {
+                probed = row(connection, effect.probe());
+            }
+            watch = engine.watch(connection);
+            reached = true;
+        }
+        parameterized = !statement.bindParams().isEmpty();
+        ExecutionResult result = asBatch && !parameterized
+                ? executor.executeAsBatch(statement)
+                : executor.execute(statement);
+        engine.ran(sql, result);
+        return result;
     }
 
     /** True while the session's next statement belongs to a transaction on its own connection. */
@@ -97,19 +205,65 @@ public final class NativeBackendSession implements AutoCloseable {
         return lease.inTransaction();
     }
 
+    /** True if the session's next statement has to run on its own connection. */
     boolean hasSessionState() {
+        return holdsSomething() || needsOwnConnection;
+    }
+
+    /** True if something of the client's is on the connection. */
+    private boolean holdsSomething() {
         return sessionState || lease.inTransaction();
+    }
+
+    /** True if keeping the connection for {@code left} would change nothing. */
+    private boolean keptAs(NativeSessionEffects.Effect left) {
+        return sessionState && (ownAnswers || left.transactionOnly());
+    }
+
+    /**
+     * Runs {@code query} on the connection the session holds, borrowing one for the occasion if it holds none: for what
+     * the front end has to ask on the client's behalf (the shape of a statement's result) where the session's own
+     * database and temporary tables count.
+     */
+    public <T> T onOwnConnection(ConnectionQuery<T> query) throws SQLException {
+        Connection connection = lease.acquire();
+        try {
+            return query.run(connection);
+        } finally {
+            releaseIfIdle();
+        }
+    }
+
+    public interface ConnectionQuery<T> {
+        T run(Connection connection) throws SQLException;
+    }
+
+    /** True once the session has to keep its connection: what it asks about may only exist there. */
+    public boolean keepsConnection() {
+        return holdsSomething();
     }
 
     /** What is about to run leaves something on the connection that decides how the session's transactions behave (an
      * isolation level): the session keeps that connection, and it never goes back to the pool. */
     public void keepForSession(String reason) {
-        lease.pinSessionState(reason);
-        sessionState = true;
+        keep(reason, true);
     }
 
-    /** True once the backend connection died while it held the client's transaction: the session cannot go on, as the
-     * transaction (or the autocommit-off mode) it believes in is gone. */
+    private void keep(String reason, boolean transactionOnly) {
+        log.debug("native session: keeping the backend connection for this session: {}", reason);
+        lease.pinSessionState(reason);
+        sessionState = true;
+        if (!transactionOnly) {
+            ownAnswers = true;
+            SessionCacheContext cache = routing.sessionCache();
+            if (cache != null) {
+                cache.holdPrivateBackendState();
+            }
+        }
+    }
+
+    /** True once the backend connection died while it held the client's transaction or session state: the session cannot
+     * go on, as the transaction, database or temporary table it believes in is gone. */
     public boolean lost() {
         return lost;
     }
@@ -122,6 +276,7 @@ public final class NativeBackendSession implements AutoCloseable {
      * @param ran what {@code sql} is if it succeeds
      */
     public void runAsWritten(String sql, Ran ran) throws SQLException {
+        endStatement();
         try {
             try (java.sql.Statement statement = lease.acquire().createStatement()) {
                 statement.execute(sql);
@@ -135,22 +290,41 @@ public final class NativeBackendSession implements AutoCloseable {
 
     /** Call after every statement run through the pipeline, whether it succeeded ({@link Ran#STATEMENT}) or not. */
     public void after(String sql, Ran ran) throws SQLException {
+        try {
+            settle(sql, ran);
+        } finally {
+            endStatement();
+        }
+    }
+
+    private void settle(String sql, Ran ran) throws SQLException {
         State state = null;
         if (lease.isHeld()) {
             Connection connection = lease.acquire();
             if (connection.isClosed()) {
-                lost = hasSessionState();
+                lost = holdsSomething();
                 discard();
                 if (lost && ran == Ran.STATEMENT) {
                     throw ErrorCatalog.sqlExceptionWithState("ERR_NATIVE_TRANSACTION_LOST", "08S01", backendName);
                 }
                 return;
             }
-            if (ran == Ran.STATEMENT && !engine.mayChangeState(sql)) {
-                lease.releaseIfIdle(); // whatever was held stays held
+            boolean ask = ran != Ran.STATEMENT || engine.mayChangeState(sql);
+            try {
+                if (ask) {
+                    state = engine.state(connection, ran == Ran.FAILED);
+                }
+                keepWhatWasLeft(connection);
+            } catch (SQLException | RuntimeException e) {
+                // what is on the connection is unknown now: it must not reach another session
+                lost = holdsSomething();
+                discard();
+                throw e;
+            }
+            if (!ask) {
+                releaseIfIdle(); // whatever was held stays held
                 return;
             }
-            state = engine.state(connection, ran == Ran.FAILED);
         }
         boolean held = state != null && (state.inTransaction() || !state.autocommit());
         boolean ends = routing.inTransaction() && switch (ran) {
@@ -168,7 +342,56 @@ public final class NativeBackendSession implements AutoCloseable {
             if (held && !routing.inTransaction()) {
                 routing.beginTransaction();
             }
-            lease.releaseIfIdle();
+            releaseIfIdle();
+        }
+    }
+
+    /** Keeps the connection if the statement that just reached it left something there, whether or not it succeeded. */
+    private void keepWhatWasLeft(Connection connection) throws SQLException {
+        if (!reached) {
+            return;
+        }
+        if (effect != null) {
+            if (parameterized && effect.endsWithCall()) {
+                return; // the server has taken it back already
+            }
+            if (!keptAs(effect) && (effect.probe() == null || !row(connection, effect.probe()).equals(probed))) {
+                keep(effect.reason(), effect.transactionOnly());
+                executor.forgetStatements(); // prepared for the connection as it was
+            }
+        } else if (watch != null && watch.stateLeft() && !(sessionState && ownAnswers)) {
+            keep("session state the server reported", false);
+            executor.forgetStatements();
+        }
+    }
+
+    private static List<Object> row(Connection connection, String query) throws SQLException {
+        try (java.sql.Statement statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery(query)) {
+            List<Object> row = new ArrayList<>();
+            if (rs.next()) {
+                for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++) {
+                    row.add(rs.getString(i));
+                }
+            }
+            return row;
+        }
+    }
+
+    private void endStatement() {
+        if (watch != null) {
+            watch.close();
+            watch = null;
+        }
+        effect = null;
+        probed = null;
+        reached = false;
+        asBatch = false;
+        parameterized = false;
+        needsOwnConnection = false;
+        SessionCacheContext cache = routing.sessionCache();
+        if (cache != null) {
+            cache.setPrivateStatement(false);
         }
     }
 
@@ -183,10 +406,22 @@ public final class NativeBackendSession implements AutoCloseable {
         }
     }
 
+    private void releaseIfIdle() {
+        if (lease.isHeld() && !lease.isPinned()) {
+            try {
+                engine.releasing(lease.acquire());
+            } catch (SQLException e) {
+                log.debug("native session: could not read what to carry over to the next connection: {}", e.getMessage());
+            }
+        }
+        lease.releaseIfIdle();
+    }
+
     private void discard() {
         boolean open = lease.inTransaction();
         lease.discard();
         sessionState = false;
+        ownAnswers = false;
         if (open && routing.inTransaction()) {
             try {
                 routing.endTransaction(false);
@@ -196,20 +431,42 @@ public final class NativeBackendSession implements AutoCloseable {
         }
     }
 
+    /**
+     * The client asked for its session to start afresh (the TDS reset-connection flag, which a client's own pool sets
+     * when it hands a connection to its next user): the connection goes, with what was on it.
+     *
+     * @param keepTransaction the open transaction is to survive; as it cannot be told apart from the rest of what is on
+     *      the connection, nothing is reset then
+     */
+    public void reset(boolean keepTransaction) {
+        if (!hasSessionState() || keepTransaction && lease.inTransaction()) {
+            return;
+        }
+        endStatement();
+        rollBack();
+        discard();
+    }
+
+    private void rollBack() {
+        if (lease.isHeld() && lease.inTransaction()) {
+            try (java.sql.Statement statement = lease.acquire().createStatement()) {
+                statement.execute("ROLLBACK"); // now, so the locks are gone when the client hears back
+            } catch (SQLException e) {
+                log.debug("native session: rollback failed, dropping the connection: {}", e.getMessage());
+            }
+        }
+    }
+
     /** Session end: an open transaction is rolled back, and a connection carrying anything of this session is dropped. */
     @Override
     public void close() {
         if (!hasSessionState()) {
+            endStatement();
             lease.close();
             return;
         }
-        if (lease.isHeld() && lease.inTransaction()) {
-            try (java.sql.Statement statement = lease.acquire().createStatement()) {
-                statement.execute("ROLLBACK"); // now, so the locks are gone when the client's disconnect completes
-            } catch (SQLException e) {
-                log.debug("native session: rollback at session end failed, dropping the connection: {}", e.getMessage());
-            }
-        }
+        endStatement();
+        rollBack();
         lease.discard();
     }
 }

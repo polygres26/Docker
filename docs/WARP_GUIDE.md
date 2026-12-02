@@ -2630,13 +2630,52 @@ autocommit off (MySQL: the server status flags; SQL Server: `@@TRANCOUNT` and `I
 it to the pool. So `COMMIT AND CHAIN`, savepoints, implicit commits by DDL and nested `BEGIN TRAN` mean what they mean
 on the backend. An isolation level the session sets keeps its connection until disconnect, which discards it. If the
 backend connection dies with a transaction on it, Warp closes the client's connection. A held connection counts
-against `WARP_POOL_MAX_SIZE`, so size that for concurrent open transactions. Other session state (`USE`, session
-variables, temporary tables, `LOCK TABLES`, SQL Server `SET` options) is **not** kept from one statement to the next
-outside a transaction. On SQL Server a batch that opens a transaction and also does other things
+against `WARP_POOL_MAX_SIZE`, so size that for concurrent open transactions. On SQL Server a batch that opens a transaction and also does other things
 (`BEGIN TRAN; INSERT ...`) is still sent as a prepared batch, for which SQL Server can be expected to raise error 266;
 send the `BEGIN TRAN` on its own. TDS transaction-manager requests (.NET's `SqlConnection.BeginTransaction`) are not supported. Verified
 against MySQL with Connector/J (`BackendTransactionLiveTest`); the SQL Server side has **not** been run against a real
 SQL Server.
+
+**Session state in mywire and mssqlwire Bridge.** A statement that leaves something on its backend connection makes
+the session keep that connection until the client disconnects, and Warp then discards the connection instead of
+returning it to the pool. The state is there for the client's later statements, and no other session gets it.
+
+| | What keeps the connection |
+|---|---|
+| mywire | `USE` (also the `COM_INIT_DB` command the `mysql` command line sends for it), user variables (`SET @x`, `:=`, `INTO @x`), session variables (`SET sql_mode`, `time_zone`, ...), temporary tables, `LOCK TABLES` and `FLUSH ... WITH READ LOCK`, `GET_LOCK`, SQL `PREPARE`, `HANDLER ... OPEN`, and whatever MySQL's session state tracking reports, such as a procedure, function or trigger that sets a variable or creates a temporary table |
+| mssqlwire | `SET` session options, `USE`, `#temp` tables and procedures, global cursors, `sp_set_session_context`, `sp_getapplock`, `sp_setapprole`, `EXECUTE AS`, `OPEN ... KEY`, `DBCC TRACEON` |
+
+* **A `SET` or `USE` that changes nothing keeps nothing** (mywire; on mssqlwire only a lone `USE`). Warp reads the
+  values before and after, at the cost of two queries, so the settings drivers send when they connect
+  (`SET character_set_results = NULL`, `SET NAMES utf8mb4`) and a `USE` of the current database do not use up a
+  connection. A `NULL` and a `utf8mb4` `character_set_results` count as the same, as Warp reads results as Unicode
+  either way. This applies to character set, `sql_mode`, time zone, timeout and similar variables set to plain values.
+* **`LAST_INSERT_ID()` does not keep a connection.** Warp carries the value with the session: it reads it when a
+  connection that generated one goes back to the pool and puts it on the next one before a statement that mentions
+  `LAST_INSERT_ID()` or `@@identity`, or a `CALL`.
+* **Size the pool for it.** Each such session holds one of the backend pool's `WARP_POOL_MAX_SIZE` connections for as
+  long as it stays connected. A driver or ORM that changes a setting when it connects (a non-default `sql_mode`, say, or
+  any `SET` option on SQL Server) therefore needs one backend connection per client connection.
+* **The result cache** neither answers such a session nor is filled by it (bypass reason `session_state`): the same SQL
+  can mean something else there. Setting only transaction characteristics does not have this effect.
+* **The state cannot move.** If the connection is lost, or Warp drains the pool at a failover or switchover, Warp closes
+  the client's connection; the client reconnects and sets its state up again.
+* **SQL Server specifics.** A SQL batch that sets such state is sent as a plain batch, because a prepared one runs in
+  `sp_executesql`, which takes `SET`, `USE` and `#temp` tables back when it returns. In a parameterized call the same
+  happens on a real server, so what SQL Server takes back keeps nothing. The TDS reset-connection flag, which a
+  client's own pool sets when it reuses a connection, drops the kept connection (unless it asks for the transaction to
+  survive and one is open). `SET FMTONLY`, `NOEXEC`, `PARSEONLY` and `SHOWPLAN_*` are not treated as state and are sent
+  as before, so do not rely on them across batches.
+* **Limits.** State is recognised from the statement's text and, on MySQL only, from what the server reports; on SQL
+  Server, state a stored procedure leaves behind is not seen. A statement that a connect-time route or a router rule
+  sends to another backend leaves its state on that backend's pooled connections. mywire ignores the database named at
+  login (sessions start in `WARP_MYSQL_DATABASE`). `ROW_COUNT()`, `FOUND_ROWS()`, `SHOW WARNINGS` and SQL Server's
+  `@@IDENTITY` are reliable only while the session holds a connection. A function or trigger that reads
+  `LAST_INSERT_ID()` without the statement mentioning it may see another session's value.
+
+Verified against MySQL with Connector/J (`BridgeSessionStateLiveTest`). The SQL Server side has **not** been run against
+a real SQL Server: `MssqlNativeSessionStateTest` checks what Warp sends and when it keeps or drops a connection, with a
+stand-in driver.
 
 Bridge mode's client-facing login is always a SEPARATE credential from its backend pool's: the
 client authenticates against Warp's own `CredentialStore` (`WARP_AUTH_USER`/`WARP_AUTH_PASSWORD`,
@@ -2651,15 +2690,12 @@ identity.
 | Emulate (`jdbc`, default) | Yes | Yes — many clients share `WARP_POOL_MAX_SIZE` Postgres connections | Yes — source SQL rewritten to Postgres dialect |
 | **Bridge** | **Yes** — real protocol parse feeds the same pipeline Emulate uses | **Yes, many-to-few** — a dedicated bounded pool of real backend connections (table above) | **No — pass-through**: verbatim source-dialect SQL reaches the real engine unmodified |
 
-Bridge mode's session-state handling and its one known gap: a pooled connection is reset on
+orawire Bridge's session-state handling and its known gap: a pooled connection is reset on
 checkout/return (any open transaction rolled back, any open statement/cursor closed) before it can
-reach a different client session, but engine-specific session state is **not** reset in this slice:
-orawire's Oracle pool resets `DBMS_SESSION` package-variable state (ALTER SESSION settings, temp
-table contents, and NLS settings still are not); mywire's/mssqlwire's pools reset neither MySQL
-session variables/temp tables nor SQL Server `SET` options/temp tables — see each Bridge
-implementation's own class javadoc (and orawire's own `NOTES.md`, checked in alongside
-`orawire.backend.OracleBridgePool`) for the full list and the credential-sharing tradeoff this
-implies. `CacheStage`/`PrimaryKeyCatalog` (the distributed
+reach a different client session, and `DBMS_SESSION` package-variable state is reset, but `ALTER
+SESSION` settings, temp table contents and NLS settings are **not** — see
+`orawire.backend.OracleBridgePool`'s class javadoc (and the `NOTES.md` checked in alongside it) for
+the full list and the credential-sharing tradeoff this implies. `CacheStage`/`PrimaryKeyCatalog` (the distributed
 row-cache/rollup stages, built against dynamowire's/mongowire's own fixed Postgres physical table
 shapes) are not Oracle-SQL-shaped and so do not cleanly generalize to Bridge's arbitrary,
 untranslated Oracle SQL; in practice their regex-matched physical shapes essentially never match
@@ -2793,16 +2829,17 @@ are identical — see the note after the table) so it gets a single row.
 | orawire | Bridge | Yes | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
 | orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
 | mywire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real MySQL's own session, untouched by Warp) | Client's real MySQL credentials, verified by real MySQL | 0.31ms |
-| mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | None — session variables and temp tables are **not** reset (disclosed gap, same shape as orawire's pre-package-variable-fix state) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
+| mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | Not reset: a session that leaves state keeps its connection, which is discarded when it disconnects (§8.1.2) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
 | mywire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — MySQL SQL → Postgres | Yes — `pg_mysql`: `LAST_INSERT_ID()`/`GROUP_CONCAT()`/`DATE_FORMAT()` and friends work via unqualified-name resolution when present; `SHOW COLUMNS`/`DESCRIBE`/`SHOW INDEX`/`SHOW VARIABLES`/`SHOW CREATE TABLE` refuse cleanly when absent (no plain-Postgres equivalent exists, §8.1.4) | N/A | Warp `CredentialStore` | 0.50ms |
 | mssqlwire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real SQL Server's own session, untouched by Warp) | Client's real SQL Server credentials, verified by real SQL Server | 0.44ms |
-| mssqlwire | Bridge | Yes | Yes, many-to-few — `MssqlBridgePool` | No — verbatim T-SQL | N/A | None — `SET` options and temp tables (`#temp`) are **not** reset (disclosed gap) | Warp `CredentialStore` vs. the pool's own shared `WARP_MSSQL_USER`/`_PASSWORD` | 0.61ms |
+| mssqlwire | Bridge | Yes | Yes, many-to-few — `MssqlBridgePool` | No — verbatim T-SQL | N/A | Not reset: a session that leaves state keeps its connection, which is discarded when it disconnects (§8.1.2; not run against a real SQL Server) | Warp `CredentialStore` vs. the pool's own shared `WARP_MSSQL_USER`/`_PASSWORD` | 0.61ms |
 | mssqlwire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — T-SQL → Postgres | Yes — `pg_sqlserver`: `CHARINDEX`/`LEN`/`IIF`/`REPLICATE` and friends work when present; `@@IDENTITY` degrades to plain Postgres's own `lastval()` when absent, with **no loss of correctness** (§8.1.4) | N/A | Warp `CredentialStore` | 0.44ms |
 
 **Reading this table alongside the detailed sections**: Relay is the cheapest and most transparent
 (real backend, real session, zero Warp-side translation risk) but gets none of the shared
-pipeline's protections. Bridge adds full pipeline coverage at the cost of the highest latency and a
-real, disclosed session-state-reset gap per engine. Emulate is the only mode that needs Shim at all,
+pipeline's protections. Bridge adds full pipeline coverage at the cost of the highest latency, and
+session state to look after: orawire has a disclosed reset gap, mywire and mssqlwire give a session
+that leaves state a connection of its own. Emulate is the only mode that needs Shim at all,
 and is now uniformly gap-checked (§8.1.4) so it degrades — never silently breaks — when Shim isn't
 installed, which matters most for managed Postgres targets (Supabase, RDS, Cloud SQL, Azure
 Database for PostgreSQL) that can't have a Shim extension installed in the first place.
@@ -2884,7 +2921,8 @@ after the table below for what actually protects against staleness in that case.
   transaction bypass the cache (reason `in_transaction`) and never store anything, so a transaction's
   own uncommitted rows are never handed to another session; `WARP_CACHE_READS_IN_TRANSACTIONS=true`
   lets them be *answered* from the cache (never stored). A session that has written a table and not
-  committed reads that table from the backend (reason `pending_write`). orawire follows
+  committed reads that table from the backend (reason `pending_write`). A mywire or mssqlwire Bridge session whose
+  connection carries state of its own (§8.1.2) bypasses the cache altogether (reason `session_state`). orawire follows
   Oracle's model: every session is in an implicit transaction, ended by the client's commit flag, a
   `COMMIT` call, or a rollback.
 - **DDL and procedure calls inside a transaction** are invalidated **at once and again when the
@@ -3177,7 +3215,8 @@ backend connection for its whole life: Warp borrows one **when a statement or tr
 **as soon as the response is computed**, unless the session holds state that lives on that one physical
 connection. Hundreds of mostly-idle clients then share `WARP_POOL_MAX_SIZE=10` connections. The HTTP frontends (including pubsubwire, which never holds a connection across a long poll, a StreamingPull stream, a push request or an idle wait -- every poll, ack, publish and lease is one short borrow; the streams share one pump per subscription -- and gcswire, whose uploads borrow a connection per data chunk and never hold one while a client trickles a body, and the awswire services -- SNS, Kinesis, Secrets Manager, SSM, KMS, STS -- which borrow one pooled connection per short statement or transaction, never across an outbound SNS delivery, a SubscribeToShard stream or a KMS call, and never nest a second borrow inside a transaction) and
 gRPC already borrowed per request; the Relay modes are a byte relay on a dedicated connection and are unchanged;
-mywire/mssqlwire Bridge borrows per statement and holds the connection for the length of a transaction (§8.1.2).
+mywire/mssqlwire Bridge borrows per statement and holds the connection for the length of a transaction, or, once the
+session leaves state on it, until the client disconnects (§8.1.2).
 
 **What pins a session** (it keeps its connection until the state is gone):
 
