@@ -1,5 +1,7 @@
 package com.sayonora.warp.mssqlwire.frontend;
 
+import com.sayonora.warp.core.SourceDialect;
+import com.sayonora.warp.core.SqlKeywords;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -245,13 +247,7 @@ public final class TdsTokens {
     private static final int CMD_UPDATE = 197;
 
     public static int curCmdFor(String sql) {
-        String trimmed = sql.stripLeading();
-        int space = 0;
-        while (space < trimmed.length() && !Character.isWhitespace(trimmed.charAt(space))) {
-            space++;
-        }
-        String keyword = trimmed.substring(0, space).toUpperCase(java.util.Locale.ROOT);
-        return switch (keyword) {
+        return switch (SqlKeywords.leading(sql, SourceDialect.SQL_SERVER)) {
             case "INSERT" -> CMD_INSERT;
             case "DELETE" -> CMD_DELETE;
             case "UPDATE" -> CMD_UPDATE;

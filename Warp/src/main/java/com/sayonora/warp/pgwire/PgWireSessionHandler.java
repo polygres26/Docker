@@ -742,7 +742,7 @@ public final class PgWireSessionHandler implements Runnable {
     }
 
     private static String commandTag(String sql, int updateCount) {
-        String verb = sql.strip().split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT);
+        String verb = com.sayonora.warp.core.SqlKeywords.leading(sql, SourceDialect.POSTGRES);
         return switch (verb) {
             case "INSERT" -> "INSERT 0 " + updateCount;
             case "UPDATE" -> "UPDATE " + updateCount;

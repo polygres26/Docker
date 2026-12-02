@@ -1,5 +1,7 @@
 package com.sayonora.warp.orawire.ttc;
 
+import com.sayonora.warp.core.SourceDialect;
+import com.sayonora.warp.core.SqlKeywords;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -402,10 +404,10 @@ public final class ExecuteRequestReader {
      * protocol is opcode-driven, not client-driven), so this reads BOTH candidate windows -- with
      * the marker skipped and without -- and keeps whichever one actually decodes to a real SQL
      * statement (starts with a real SQL keyword), the one signal that's genuinely unambiguous
-     * regardless of which client sent it. Falls back to the no-skip reading (this class's own
-     * pre-fix default) on the practically-unreachable case where NEITHER candidate looks like real
-     * SQL, so a genuinely novel client shape fails the same way the old unconditional read did,
-     * not silently worse.
+     * regardless of which client sent it. A statement that begins with a comment matches neither test:
+     * see {@link #isCommentedSqlBehindLengthByte}. Falls back to the no-skip reading (this class's own
+     * pre-fix default) when neither window is accepted, so a genuinely novel client shape fails the
+     * same way the old unconditional read did, not silently worse.
      */
     private static String readSqlText(TtcReader r, int sqlLength) {
         String withoutSkip = decode(r.peekRawBytes(0, sqlLength));
@@ -415,13 +417,29 @@ public final class ExecuteRequestReader {
         }
         if (r.remaining() >= 1 + sqlLength) {
             String withSkip = decode(r.peekRawBytes(1, sqlLength));
-            if (looksLikeRealSql(withSkip)) {
+            if (looksLikeRealSql(withSkip) || isCommentedSqlBehindLengthByte(r, sqlLength, withSkip)) {
                 r.readRawBytes(1 + sqlLength);
                 return withSkip;
             }
         }
         r.readRawBytes(sqlLength);
         return withoutSkip;
+    }
+
+    /** The largest value the byte that starts the integer field after the SQL text can have: it counts that integer's bytes. */
+    private static final int MAX_INTEGER_LENGTH_BYTE = 8;
+
+    /**
+     * Whether a statement that begins with a comment sits behind a redundant length byte. Looking past the comments is not enough to
+     * choose, because the first character of a statement sent WITHOUT that byte can look like one ({@code -} is 45, {@code /} is 47).
+     * So the byte the shorter window would stop before must also be statement text (its last character) rather than the start of the
+     * next field. python-oracledb needs this: read one byte out, the rest of its message was misaligned and the client hung.
+     */
+    private static boolean isCommentedSqlBehindLengthByte(TtcReader r, int sqlLength, String withSkip) {
+        return sqlLength < TtcConstants.TNS_LONG_LENGTH_INDICATOR
+                && r.peekRawBytes(0, 1)[0] == (byte) sqlLength
+                && (r.peekRawBytes(sqlLength, 1)[0] & 0xFF) > MAX_INTEGER_LENGTH_BYTE
+                && SQL_LEADING_KEYWORDS.contains(SqlKeywords.leading(withSkip, SourceDialect.ORACLE));
     }
 
     private static String decode(byte[] bytes) {
