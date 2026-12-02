@@ -1,7 +1,5 @@
 package com.sayonora.warp.orawire.ttc;
 
-import com.sayonora.warp.core.SourceDialect;
-import com.sayonora.warp.core.SqlKeywords;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -291,9 +289,8 @@ public final class ExecuteRequestReader {
     private static int findSqlStatementStart(byte[] payload) {
         // Real bug this fixes, found live: this used to scan for its own separate, narrower
         // keyword list (SELECT/INSERT/UPDATE/DELETE/WITH/MERGE/BEGIN/CALL only) instead of the
-        // fuller SQL_LEADING_KEYWORDS set declared just below in this same class (already used by
-        // looksLikeRealSql for an analogous purpose) -- missing CREATE/ALTER/DROP/TRUNCATE/GRANT/
-        // REVOKE/COMMIT/ROLLBACK/SET/DECLARE/EXPLAIN/ANALYZE/COMMENT/LOCK/SAVEPOINT/RENAME meant
+        // fuller SQL_LEADING_KEYWORDS set declared just below in this same class -- missing
+        // CREATE/ALTER/DROP/TRUNCATE/GRANT/REVOKE/COMMIT/ROLLBACK/SET/DECLARE/EXPLAIN/ANALYZE/COMMENT/LOCK/SAVEPOINT/RENAME meant
         // every DDL statement (confirmed live: a real non-dblink native-OCI client's "CREATE TABLE ..." login-session
         // scenario) threw "could not locate a SQL statement in this Execute request by scanning"
         // instead of ever reaching the SQL server, since this narrower fallback reader is the one
@@ -374,74 +371,65 @@ public final class ExecuteRequestReader {
         return (v >= 0x20 && v < 0x7F) || v == '\t';
     }
 
-    // Real, disclosed leading keywords for every statement kind a client would send through
-    // Execute -- deliberately NOT client-identity-based (see this method's own javadoc for why):
-    // this is a check against the message's own decoded content, the same kind of signal
-    // #isLikelySqlTextByte already uses elsewhere in this class, not who's connected.
+    // The leading keywords the scanning fallback looks for: every statement kind a client would send through Execute.
     private static final java.util.Set<String> SQL_LEADING_KEYWORDS = java.util.Set.of(
             "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE",
             "GRANT", "REVOKE", "COMMIT", "ROLLBACK", "SET", "BEGIN", "DECLARE", "CALL", "EXPLAIN",
             "WITH", "ANALYZE", "COMMENT", "LOCK", "SAVEPOINT", "RENAME");
 
-    private static boolean looksLikeRealSql(String candidate) {
-        String trimmed = candidate.stripLeading();
-        int end = 0;
-        while (end < trimmed.length() && Character.isLetter(trimmed.charAt(end))) {
-            end++;
-        }
-        return SQL_LEADING_KEYWORDS.contains(trimmed.substring(0, end).toUpperCase(java.util.Locale.ROOT));
-    }
-
-    /**
-     * Real bug, found live against two genuine Oracle clients with opposite behavior at this exact
-     * field: a real legacy-protocol session showed NO redundant length-prefix byte before SQL text (a fixed
-     * {@code readRawBytes(sqlLength)} read was correct there -- see this method's git history for
-     * the original investigation), but a real {@code a legacy-protocol client} (thin-mode) session DOES send
-     * one -- confirmed live via byte-level tracing: the byte immediately before a {@code "SELECT
-     * ..."} statement's real content was {@code 0x26}, exactly equal to {@code sqlLength}, i.e. a
-     * genuine redundant echo of the length just parsed, not a coincidental first-character match.
-     * Skipping it unconditionally (the pre-regression behavior) broke that legacy-protocol client; never skipping it (the
-     * regression this replaces) breaks a legacy-protocol client. Neither client's own identity is available
-     * here to key off of (and using one would be the wrong signal regardless -- Oracle's wire
-     * protocol is opcode-driven, not client-driven), so this reads BOTH candidate windows -- with
-     * the marker skipped and without -- and keeps whichever one actually decodes to a real SQL
-     * statement (starts with a real SQL keyword), the one signal that's genuinely unambiguous
-     * regardless of which client sent it. A statement that begins with a comment matches neither test:
-     * see {@link #isCommentedSqlBehindLengthByte}. Falls back to the no-skip reading (this class's own
-     * pre-fix default) when neither window is accepted, so a genuinely novel client shape fails the
-     * same way the old unconditional read did, not silently worse.
-     */
-    private static String readSqlText(TtcReader r, int sqlLength) {
-        String withoutSkip = decode(r.peekRawBytes(0, sqlLength));
-        if (looksLikeRealSql(withoutSkip)) {
-            r.readRawBytes(sqlLength);
-            return withoutSkip;
-        }
-        if (r.remaining() >= 1 + sqlLength) {
-            String withSkip = decode(r.peekRawBytes(1, sqlLength));
-            if (looksLikeRealSql(withSkip) || isCommentedSqlBehindLengthByte(r, sqlLength, withSkip)) {
-                r.readRawBytes(1 + sqlLength);
-                return withSkip;
-            }
-        }
-        r.readRawBytes(sqlLength);
-        return withoutSkip;
-    }
-
-    /** The largest value the byte that starts the integer field after the SQL text can have: it counts that integer's bytes. */
+    /** The largest value the first byte of the integer that follows the SQL text can have: it counts that integer's bytes. */
     private static final int MAX_INTEGER_LENGTH_BYTE = 8;
 
     /**
-     * Whether a statement that begins with a comment sits behind a redundant length byte. Looking past the comments is not enough to
-     * choose, because the first character of a statement sent WITHOUT that byte can look like one ({@code -} is 45, {@code /} is 47).
-     * So the byte the shorter window would stop before must also be statement text (its last character) rather than the start of the
-     * next field. python-oracledb needs this: read one byte out, the rest of its message was misaligned and the client hung.
+     * Reads the SQL text of a fresh parse. Clients frame it in three ways, all captured live:
+     * <ul>
+     *   <li>ojdbc (ojdbc11 23.8) sends the {@code sqlLength} bytes and nothing else, whatever the length;
+     *   <li>python-oracledb (thin mode, 4.0.2) up to 252 bytes sends one byte repeating the length, then the text;
+     *   <li>python-oracledb beyond that sends {@code 0xFE}, then chunks, each a length and its bytes, ended by a zero length.
+     * </ul>
+     * Which one it is follows from the framing alone, never from what the text says. Judging by whether a reading starts like SQL
+     * is not enough: a length byte of 9-13 or 28-32 passes for leading white space, and a statement that opens with a parenthesis
+     * or an unlisted word passes for nothing. Either way the text came out one byte out of step, the rest of the message was
+     * misread, and the client could hang.
+     *
+     * <p>{@code 0xFE} occurs nowhere in UTF-8, so it can only be the chunk indicator. A first byte equal to {@code sqlLength} can
+     * still be either a length byte or the first character of bare text ({@code C} is 67, a space 32); the byte at offset
+     * {@code sqlLength} settles it. Behind a length byte that is the last character of the text. For bare text it is already the
+     * next field, an integer, whose first byte is a small count.
      */
-    private static boolean isCommentedSqlBehindLengthByte(TtcReader r, int sqlLength, String withSkip) {
-        return sqlLength < TtcConstants.TNS_LONG_LENGTH_INDICATOR
-                && r.peekRawBytes(0, 1)[0] == (byte) sqlLength
-                && (r.peekRawBytes(sqlLength, 1)[0] & 0xFF) > MAX_INTEGER_LENGTH_BYTE
-                && SQL_LEADING_KEYWORDS.contains(SqlKeywords.leading(withSkip, SourceDialect.ORACLE));
+    private static String readSqlText(TtcReader r, int sqlLength) {
+        int first = r.peekRawBytes(0, 1)[0] & 0xFF;
+        if (first == TtcConstants.TNS_LONG_LENGTH_INDICATOR) {
+            return decode(readChunkedSqlText(r, sqlLength));
+        }
+        if (first == sqlLength && r.remaining() > sqlLength
+                && (r.peekRawBytes(sqlLength, 1)[0] & 0xFF) > MAX_INTEGER_LENGTH_BYTE) {
+            r.skip(1);
+        }
+        return decode(r.readRawBytes(sqlLength));
+    }
+
+    /** As {@link TtcReader#readBytesWithLength}'s chunked form, but refusing chunks that do not add up to {@code sqlLength}:
+     * a request this reader is out of step with must fail as one, before a chunk length read from the wrong place is trusted. */
+    private static byte[] readChunkedSqlText(TtcReader r, int sqlLength) {
+        r.skip(1);
+        java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
+        for (long chunk = r.readUb4(); chunk != 0; chunk = r.readUb4()) {
+            if (chunk < 0 || chunk > sqlLength - text.size()) {
+                throw new UnsupportedOperationException(
+                        "chunked SQL text does not fit the declared length of " + sqlLength + " bytes");
+            }
+            if (chunk > r.remaining()) {
+                throw new UnsupportedOperationException(
+                        "the SQL text of " + sqlLength + " bytes runs past the end of the network packet that carries it");
+            }
+            text.writeBytes(r.readRawBytes((int) chunk));
+        }
+        if (text.size() != sqlLength) {
+            throw new UnsupportedOperationException(
+                    "chunked SQL text holds " + text.size() + " bytes, declared " + sqlLength);
+        }
+        return text.toByteArray();
     }
 
     private static String decode(byte[] bytes) {
