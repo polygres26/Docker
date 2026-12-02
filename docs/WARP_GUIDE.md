@@ -2947,10 +2947,12 @@ Postgres backend with each protocol's real JDBC driver, `CacheDeclaredInvalidati
 **not** yet been run against real MySQL, SQL Server or Oracle backends, and Relay mode bypasses them
 along with the rest of the cache.
 
-**Known transaction issue on mywire, mssqlwire and orawire** (not cache-specific): with autocommit off,
-a `SELECT` that calls a writing function — and on SQL Server an `EXEC` — issued before any other write
-of the transaction is committed immediately, so a later `ROLLBACK` does not undo it. The cache is
-invalidated to match. pgwire is not affected.
+**A writing function and `ROLLBACK`** (not cache-specific): on pgwire, mywire and mssqlwire, `ROLLBACK`
+undoes what a function called from a `SELECT` (or a SQL Server `EXEC`) wrote, also when that call is the
+first thing the transaction does (limits under *Connection multiplexing*; verified against a Postgres
+backend, `FunctionWriteTransactionLiveTest`). **orawire does not by default:** with autocommit off, such a
+`SELECT` issued before any other write of the transaction is committed immediately. See
+`WARP_ORAWIRE_HOLD_FUNCTION_WRITES` under *Connection multiplexing*.
 
 **`RowCache`** (`cluster/RowCache.java`) is one Ignite cache instance shared by dynamowire, mongowire,
 and `CacheStage`'s SQL fast path — not three separate caches. Keyed by physical table name + PK +
@@ -3151,12 +3153,30 @@ backend) are a byte relay or a dedicated connection and are unchanged.
 
 | Trigger | pgwire | mywire | mssqlwire | orawire | boltwire | Released when |
 |---|---|---|---|---|---|---|
-| Open transaction: `BEGIN`/`START TRANSACTION`, JDBC/driver autocommit=false | `BEGIN` | `START TRANSACTION`/`BEGIN`; with `SET autocommit=0` from the first statement that is not a plain read | `BEGIN TRAN`; with `SET IMPLICIT_TRANSACTIONS ON` from the first statement that is not a plain read | Oracle's implicit transaction: from an uncommitted write (a plain `SELECT` runs in autocommit mode and does not pin) | Bolt `BEGIN` (explicit transaction) | `COMMIT`/`ROLLBACK` (or disconnect: rolled back) |
+| Open transaction: `BEGIN`/`START TRANSACTION`, JDBC/driver autocommit=false | `BEGIN` | `START TRANSACTION`/`BEGIN`; with `SET autocommit=0` from the first statement that is not a plain read (below) | `BEGIN TRAN`; with `SET IMPLICIT_TRANSACTIONS ON` from the first statement that is not a plain read (below) | Oracle's implicit transaction: from an uncommitted write (a plain `SELECT` runs in autocommit mode and does not pin; see `WARP_ORAWIRE_HOLD_FUNCTION_WRITES` below) | Bolt `BEGIN` (explicit transaction) | `COMMIT`/`ROLLBACK` (or disconnect: rolled back) |
 | SQL-level cursor | `DECLARE ... CURSOR` until `CLOSE`/end of transaction | — | — | — | — | `CLOSE` / transaction end |
 | Session state on the backend | non-`LOCAL` `SET`/`RESET`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `DISCARD`, `LISTEN`, SQL `PREPARE`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, `pg_advisory_lock*`, `set_config`, `nextval`/`currval`/`lastval`, `DECLARE ... WITH HOLD` | `SET time_zone`, `SET TRANSACTION ISOLATION LEVEL`, `CREATE TEMPORARY TABLE`, sequences | `#temp` tables, sequences | `seq.NEXTVAL/CURRVAL`, `ALTER SESSION`, `DBMS_OUTPUT`/`DBMS_SESSION` | none | **disconnect only** (irreversible) |
 
 Notes:
 
+* **What a plain read is** (mywire, mssqlwire). With autocommit off, Warp begins the backend transaction at the first
+  statement that might write, so a session that only reads holds no connection. A plain read is a single `SELECT` (or
+  `WITH ... SELECT`) that takes no lock, changes no session state, and calls nothing but built-in functions Warp knows
+  to be read-only (`count`, `coalesce`, `upper`, `getdate`, ...). Any other call begins the transaction: a user-defined
+  function, a schema-qualified or quoted function name, a built-in Warp does not list, and every SQL Server `EXEC` or
+  procedure RPC except the catalog procedures (`sp_columns`, `sp_tables`, ...). The session then holds its connection
+  until `COMMIT`/`ROLLBACK`, even if the function only reads, so size the pool for that. The test is on the text of
+  the statement: a write hidden behind a view, an operator, a cast, a function written without parentheses, or a
+  user function that shares a built-in's name and is called without a schema is not detected and, as the first
+  statement of a transaction, is committed at once.
+* **Functions that write, on orawire** (`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`, default `false`). The Oracle JDBC thin
+  driver sends the same bytes for a query whether the client's autocommit is on or off, so Warp cannot tell which the
+  client wants. By default a `SELECT` that is the first statement of a transaction runs in autocommit, so what its
+  function writes is committed at once, whatever the client's setting. With `true`, a `SELECT` that is not a plain read
+  (as above) joins the transaction: `ROLLBACK` undoes the write, but a client with autocommit **on** now has it
+  committed only with its next statement that carries the commit flag, and loses it if the session ends first. Turn it
+  on when clients that call writing functions from queries run with autocommit off. (Oracle itself rejects DML inside a
+  query unless the function is an autonomous transaction.)
 * **Session-state pins are irreversible** — Warp cannot prove a `SET` or temp table is gone, so the session keeps
   that physical connection until it disconnects. On disconnect the connection is wiped before it returns to the pool
   (`RESET ALL`, `DISCARD TEMP`, `DISCARD SEQUENCES`, `CLOSE ALL`, `UNLISTEN *`, `pg_advisory_unlock_all()`), or

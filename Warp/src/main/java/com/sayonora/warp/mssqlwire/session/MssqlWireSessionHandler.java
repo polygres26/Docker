@@ -67,13 +67,14 @@ public final class MssqlWireSessionHandler implements Runnable {
     private boolean inTransaction;
     // SET IMPLICIT_TRANSACTIONS ON (what mssql-jdbc / FreeTDS send for autocommit=false): SQL Server starts the
     // transaction at the next statement, not at the SET. Tracked as a mode, so an idle autocommit-off client holds
-    // no backend connection; the connection is borrowed and pinned when the first statement that is not a plain
-    // read runs (see executeQuery) and released at COMMIT/ROLLBACK, after which the mode is still on.
+    // no backend connection; the connection is borrowed and pinned when the first statement that might write
+    // runs (see ensurePhysicalTransaction) and released at COMMIT/ROLLBACK, after which the mode is still on.
     private boolean implicitTransactions;
     // BEGIN TRAN: the transaction exists logically (inTransaction) from here, but the backend connection is only
-    // borrowed and pinned by the first statement that is not a plain read (ensurePhysicalTransaction) -- pymssql
+    // borrowed and pinned by the first statement that might write (ensurePhysicalTransaction) -- pymssql
     // begins a transaction right after connecting, and that must not pin a connection while the client is idle.
-    // Reads before the first write run in autocommit mode, which is indistinguishable at READ COMMITTED.
+    // Reads before the first write run in autocommit mode, which is indistinguishable at READ COMMITTED. An EXEC,
+    // or a SELECT calling a function Warp does not know to be read-only, might write.
     private boolean pendingBegin;
     // SCOPE_IDENTITY() / @@IDENTITY are per-session: with the connection released after every statement they are
     // answered from the generated key of this session's last INSERT instead of from the backend.
@@ -445,16 +446,20 @@ public final class MssqlWireSessionHandler implements Runnable {
     }
 
     /** Borrows and pins the backend connection for the transaction the client is in (BEGIN TRAN) or implicitly
-     * starts (IMPLICIT_TRANSACTIONS ON), at the first statement that needs it -- see {@link #pendingBegin}. */
-    private void ensurePhysicalTransaction(String sql) throws SQLException {
+     * starts (IMPLICIT_TRANSACTIONS ON), at the first statement that needs it -- see {@link #pendingBegin}.
+     *
+     * @param calledProcedure the procedure {@code sql} was rewritten from (EXEC or a procedure RPC), else
+     *      {@code null}. A procedure may write whatever its name looks like. */
+    private void ensurePhysicalTransaction(String sql, String calledProcedure) throws SQLException {
         if (!(pendingBegin || implicitTransactions) || lease.inTransaction()) {
             return;
         }
         // warp_invalidate reads like a plain SELECT but belongs to the transaction: it takes effect at COMMIT.
         if (!CacheCommands.isInvalidateCall(sql, SourceDialect.SQL_SERVER)
                 && lease.pinReason() == null && !lease.hasSettings()
-                && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.SQL_SERVER, sql)) {
-            return; // nothing to keep on the connection yet
+                && (calledProcedure == null || com.sayonora.warp.core.SessionStatePins.isCatalogProcedure(calledProcedure))
+                && com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.SQL_SERVER, sql)) {
+            return; // nothing to keep on the connection yet, and nothing a ROLLBACK would have to undo
         }
         if (route.permitsDefault()) {
             lease.begin(); // a session routed to another backend never borrows the default backend's connection
@@ -689,7 +694,7 @@ public final class MssqlWireSessionHandler implements Runnable {
         int rowsInserted = 0;
         try {
             try {
-                ensurePhysicalTransaction(insertSql);
+                ensurePhysicalTransaction(insertSql, null);
                 for (List<Object> row : bcp.rows()) {
                     Statement statement = route.apply(
                             Statement.of(SourceDialect.SQL_SERVER, insertSql, row, accessContext));
@@ -839,7 +844,7 @@ public final class MssqlWireSessionHandler implements Runnable {
                     // the executor at the moment the statement really needs the backend, kept while the
                     // session is pinned (open transaction, session state), otherwise returned to the pool right
                     // after -- see SessionConnectionLease.
-                    ensurePhysicalTransaction(sql);
+                    ensurePhysicalTransaction(sql, calledProcedure);
                     String pinReason = com.sayonora.warp.core.SessionStatePins.sessionStateReason(SourceDialect.SQL_SERVER, sql);
                     if (pinReason != null) {
                         lease.pinSessionState(pinReason);

@@ -150,6 +150,16 @@ public final class RequestLoop {
     // releases the connection afterwards; an uncommitted write leaves this true until COMMIT/ROLLBACK.
     private boolean transactionDirty;
 
+    // WARP_ORAWIRE_HOLD_FUNCTION_WRITES=true: a SELECT calling a function Warp does not know to be read-only is not
+    // a plain read, so what it writes stays in the client's transaction and a ROLLBACK undoes it. Off by default
+    // because an Oracle client does not say on a query whether it is in autocommit (the JDBC thin driver sends the
+    // same bytes either way): turned on, an autocommit client's write made this way stays uncommitted until its next
+    // statement that carries the commit flag, and is rolled back if the session ends first. Off, such a SELECT
+    // commits at once when it is the first statement of a transaction. Real Oracle allows a query to write only
+    // through an autonomous transaction, which commits at once too.
+    private static final boolean HOLD_FUNCTION_WRITES =
+            "true".equalsIgnoreCase(System.getenv("WARP_ORAWIRE_HOLD_FUNCTION_WRITES"));
+
     // Built once per session and reused across every Execute, instead of a fresh
     // JdbcBackendExecutor + RoutingBackendExecutor + StatementPipeline object graph per call --
     // same pattern PgWireSessionHandler already uses. primaryConn is stable across a session's
@@ -1494,7 +1504,9 @@ public final class RequestLoop {
         // (SELECT warp_invalidate(...) looks like a pure read, but it belongs to the client's transaction:
         // committing on its behalf would invalidate before the client's own COMMIT.)
         boolean pureRead = canMultiplex && !transactionDirty && !cacheCommand
-                && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText);
+                && (HOLD_FUNCTION_WRITES
+                        ? com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.ORACLE, request.sqlText)
+                        : com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText));
         boolean useNativeAutocommit = (wantsCommit || pureRead) && !dual && replicaConnections.isEmpty() && xaTransaction == null;
         // A real DML array-execute (the JDBC driver's PreparedStatement.addBatch()/executeBatch(), confirmed
         // live -- see ExecuteRequest#bindRows's own javadoc) carries one bind row per batched
