@@ -18,6 +18,8 @@ import org.apache.ignite.cache.affinity.rendezvous.ClusterNodeAttributeAffinityB
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.spi.discovery.DiscoverySpi;
+import org.apache.ignite.spi.discovery.isolated.IsolatedDiscoverySpi;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.TcpDiscoveryIpFinder;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.gce.TcpDiscoveryGoogleStorageIpFinder;
@@ -56,15 +58,18 @@ public final class WarpCluster {
         if (!enabled) {
             return disabled();
         }
-        TcpDiscoveryIpFinder ipFinder = buildIpFinderFromEnv();
-        return start(ipFinder, discoveryDescriptionForLogging());
+        TcpDiscoverySpi discoverySpi = new TcpDiscoverySpi();
+        discoverySpi.setIpFinder(buildIpFinderFromEnv());
+        return start(discoverySpi, discoveryDescriptionForLogging());
     }
 
+    /**
+     * The embedded node behind the caches of an instance that is not clustered. It joins no other node and no
+     * node can join it. Looking for peers, even on loopback only, merges every Warp on the host into one grid,
+     * and cache keys do not name the backend's address: one instance would answer from another's database.
+     */
     public static WarpCluster startSingleNodeForCacheOnly() {
-        
-        TcpDiscoveryVmIpFinder ipFinder = new TcpDiscoveryVmIpFinder();
-        ipFinder.setAddresses(List.of("127.0.0.1:47500"));
-        return start(ipFinder, "static (single-node cache-only mode)");
+        return start(new IsolatedDiscoverySpi(), "none (single-node cache-only mode)");
     }
 
     private static String discoveryDescriptionForLogging() {
@@ -156,10 +161,7 @@ public final class WarpCluster {
         return value;
     }
 
-    private static WarpCluster start(TcpDiscoveryIpFinder ipFinder, String discoveryDescription) {
-        TcpDiscoverySpi discoverySpi = new TcpDiscoverySpi();
-        discoverySpi.setIpFinder(ipFinder);
-
+    private static WarpCluster start(DiscoverySpi discoverySpi, String discoveryDescription) {
         IgniteConfiguration cfg = new IgniteConfiguration();
         cfg.setIgniteInstanceName("warp");
         cfg.setDiscoverySpi(discoverySpi);

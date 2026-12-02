@@ -2880,7 +2880,8 @@ after the table below for what actually protects against staleness in that case.
   An exact-key point write removes one row, and a read that began before that commit can still store
   its pre-commit answer for that one row until the TTL — a window of one backend round trip; every
   other write form is closed by the generation token. In a cluster the tokens are replicated, so the
-  same rules hold across nodes; without `WARP_CLUSTER_ENABLED` each node has its own cache.
+  same rules hold across nodes; without `WARP_CLUSTER_ENABLED` each node has its own cache, also when
+  several instances run on one host: the embedded Ignite node then looks for no peers and none can join it.
 
 **Telling the cache what it cannot see.** A stored procedure, a trigger or a job inside the database
 changes tables without Warp reading the SQL that does it. There are three ways to say so.
