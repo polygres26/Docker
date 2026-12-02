@@ -3,20 +3,15 @@ package com.sayonora.warp.core;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sayonora.warp.license.LicenseKeyGenTool;
 import com.sayonora.warp.testsupport.RealOracle;
 import com.sayonora.warp.testsupport.RealPostgres;
 import com.sayonora.warp.testsupport.WarpProcess;
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -93,28 +88,6 @@ class ThreeOracleBackendsHashShardedByCustomerIdIntegrationTest {
 
     private static final String DDL = "CREATE TABLE orders (id NUMBER PRIMARY KEY, customer_id NUMBER, amount NUMBER)";
 
-    // Same real, deliberately-offline Ed25519 signing key LicenseIntegrationTest itself commits
-    // for exactly this reason -- four real backends (default + 3 Oracle shards) exceeds the
-    // Developer-edition 3-backend cap (see BackendRegistry.fromConfig's own license check), and
-    // this test's whole point is proving genuine 3-way sharding, not working around the cap by
-    // shrinking to 2 real shards.
-    private static final String LICENSE_PRIVATE_KEY_B64 =
-            "MC4CAQAwBQYDK2VwBCIEIL6Icy/4IPbMRpzHSxFIQqyLwDXKgcP7T/Y2UWJjvfE6";
-
-    private static String generateEnterpriseLicenseKey() throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        PrintStream original = System.out;
-        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
-        try {
-            LicenseKeyGenTool.main(List.of(
-                    "--private-key", LICENSE_PRIVATE_KEY_B64, "--tier", "ENTERPRISE", "--licensed-to", "Test Suite"
-            ).toArray(new String[0]));
-        } finally {
-            System.setOut(original);
-        }
-        return out.toString(StandardCharsets.UTF_8).strip();
-    }
-
     private int rowCountOn(RealOracle oracle) throws SQLException {
         try (Connection c = DriverManager.getConnection(oracle.jdbcUrl(), oracle.sysUsername(), oracle.sysPassword());
                 Statement st = c.createStatement();
@@ -160,7 +133,11 @@ class ThreeOracleBackendsHashShardedByCustomerIdIntegrationTest {
         warp = WarpProcess.builder()
                 .pgBackend(postgres.host(), postgres.port(), postgres.database(), postgres.username(), postgres.password())
                 .frontend("orawire", "WARP_ORAWIRE_PORT")
-                .env("WARP_LICENSE_KEY", generateEnterpriseLicenseKey())
+                // Four backends are over the Developer-tier cap of three. With no license key and the switch
+                // off, a plain build is unrestricted (License.fromEnv); both are set so the caller's shell
+                // cannot change that.
+                .env("WARP_LICENSE_KEY", "")
+                .env("WARP_ENFORCE_DEVELOPER_TIER", "false")
                 .env("WARP_BACKENDS", backends)
                 .env("WARP_BACKEND_SETS", "oracle-shards=ora1,ora2,ora3")
                 // The set name, not the raw "ora1,ora2,ora3" list -- the whole point of this test
