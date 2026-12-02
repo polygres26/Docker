@@ -125,7 +125,7 @@ public final class FirewallRuleStore implements AutoCloseable {
                 FirewallStage.Action action = "deny".equalsIgnoreCase(rs.getString("action"))
                         ? FirewallStage.Action.DENY : FirewallStage.Action.ALLOW;
                 String statementType = rs.getString("statement_type");
-                Pattern tablePattern = globToPattern(rs.getString("table_pattern"));
+                Pattern tablePattern = globToPattern(rs.getString("table_pattern"), action);
                 String rawSqlPattern = rs.getString("sql_pattern");
                 Pattern sqlPattern = rawSqlPattern == null || rawSqlPattern.isBlank()
                         ? null : Pattern.compile(rawSqlPattern, Pattern.CASE_INSENSITIVE);
@@ -136,17 +136,23 @@ public final class FirewallRuleStore implements AutoCloseable {
         return rules;
     }
 
-    private static Pattern globToPattern(String glob) {
+    /**
+     * A deny rule's glob also matches a name written with more qualification than the glob gives ({@code orders}
+     * matches {@code public.orders}). An allow rule's matches only as far as it says, so that allowing
+     * {@code orders} allows no other schema's.
+     */
+    private static Pattern globToPattern(String glob, FirewallStage.Action action) {
         if (glob == null || glob.isBlank()) {
             return null;
         }
+        String qualification = action == FirewallStage.Action.DENY ? "(?:.*\\.)?" : "";
         String[] segments = glob.split("\\.", 2);
         StringBuilder regex = new StringBuilder("^");
         if (segments.length == 2) {
-            regex.append("(?:").append(translateGlobSegment(segments[0])).append("\\.)?")
+            regex.append("(?:").append(qualification).append(translateGlobSegment(segments[0])).append("\\.)?")
                     .append(translateGlobSegment(segments[1]));
         } else {
-            regex.append(translateGlobSegment(glob));
+            regex.append(qualification).append(translateGlobSegment(glob));
         }
         regex.append("$");
         return Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE);
