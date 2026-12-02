@@ -23,7 +23,8 @@ final class PiggybackBody {
      * by reading a body exactly: anywhere else such bytes are as likely part of a body.
      */
     static boolean messageStartsAt(byte[] data, int i) {
-        return i == data.length || i < data.length - 1
+        // The byte after the tag is the function code, never zero.
+        return i == data.length || i < data.length - 1 && data[i + 1] != 0
                 && (data[i] == TtcConstants.MSG_TYPE_FUNCTION || data[i] == TtcConstants.MSG_TYPE_PIGGYBACK);
     }
 

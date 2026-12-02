@@ -191,6 +191,12 @@ class UnreadableRequestTest {
     }
 
     @Test
+    void aTagFollowedByAZeroByteStartsNoMessage() {
+        byte[] rest = HexFormat.of().parseHex((clientIdentifier(4) + " 666f7572 0300").replace(" ", ""));
+        assertThrows(RuntimeException.class, () -> RequestLoop.endToEndAttributesEnd(rest));
+    }
+
+    @Test
     void attributesThatDoNotAddUpAreRefused() {
         assertThrows(RuntimeException.class,
                 () -> RequestLoop.endToEndAttributesEnd(attributes(clientIdentifier(9), "four")));
