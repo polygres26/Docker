@@ -105,6 +105,8 @@ public final class MssqlWireSessionHandler implements Runnable {
     // same connection, unlike a real backend's actual statement-cache identifiers.
     private final Map<Integer, String> preparedRpcStatements = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger nextPreparedHandle = new java.util.concurrent.atomic.AtomicInteger(1);
+    // SET ROWCOUNT / SET FMTONLY, applied by Warp itself in translated mode (never set in native mode).
+    private final TsqlSessionSettings sessionSettings = new TsqlSessionSettings(this::onlyPostgresBackends);
 
     public MssqlWireSessionHandler(Socket clientSocket, ServerOptions options,
             List<PipelineStage> sharedStages, BackendRegistry backendRegistry) {
@@ -139,6 +141,11 @@ public final class MssqlWireSessionHandler implements Runnable {
             return false;
         }
         return true;
+    }
+
+    private boolean onlyPostgresBackends() {
+        return backendRegistry == null
+                || backendRegistry.all().stream().allMatch(target -> target.dialect() == SourceDialect.POSTGRES);
     }
 
     private static String databaseOfUse(String sql) {
@@ -503,6 +510,9 @@ public final class MssqlWireSessionHandler implements Runnable {
     private void queryLoop(DataInputStream in, OutputStream out, TdsPacket packets) throws IOException {
         while (true) {
             TdsPacket.Message msg = packets.readMessage(in);
+            if (msg.resetsConnection()) {
+                sessionSettings.reset();
+            }
             switch (msg.type()) {
                 case TdsPacketType.SQL_BATCH -> {
                     String sql = SqlBatchReader.readSqlText(msg.payload());
@@ -600,12 +610,9 @@ public final class MssqlWireSessionHandler implements Runnable {
     // bulk copy can't even start ("Unable to retrieve column metadata", the SELECT passed straight
     // through to Postgres, which has no FMTONLY concept and chokes on the literal T-SQL syntax).
     // Real SQL Server semantics: FMTONLY is a session-level setting that persists until explicitly
-    // turned off; this codebase has no per-session query-execution-suppression state to model that
-    // faithfully, so it's handled per-statement instead -- narrower than the real feature (a
-    // FMTONLY ON with no matching OFF anywhere in the SAME batch, which is exactly what
-    // SQLServerBulkCopy sends and the only shape found live), but correctly covers the one real
-    // client behavior this project has actually observed. This pattern serves native mode; in
-    // translated mode TsqlSetBatch reads the statement.
+    // turned off (or, set in dynamic SQL like this probe, until that returns). This pattern serves native
+    // mode and only covers a query in the SAME batch; in translated mode TsqlSetBatch reads the statement and
+    // TsqlSessionSettings keeps the setting.
     private static final Pattern FMTONLY_ON = Pattern.compile(
             "(?is)^\\s*SET\\s+FMTONLY\\s+ON\\s+(.*?)\\s*(?:;\\s*SET\\s+FMTONLY\\s+OFF\\s*;?)?\\s*$");
 
@@ -725,9 +732,11 @@ public final class MssqlWireSessionHandler implements Runnable {
      *      and so no longer says it is one; otherwise {@code null} */
     private void executeQuery(OutputStream out, TdsPacket packets, String sql, List<Object> bindParams,
             boolean viaRpc, Integer prepareHandleToReturn, String calledProcedure) throws IOException {
+        boolean dynamicSql = viaRpc || BARE_SP_EXECUTESQL.matcher(sql).matches();
         sql = rewriteBcpSysColumnsProbe(unwrapBareSpExecuteSql(sql));
         Matcher insertBulk = INSERT_BULK.matcher(sql);
-        if (insertBulk.matches()) {
+        // Under SET ROWCOUNT or SET FMTONLY ON it falls through, and is refused like any other write.
+        if (insertBulk.matches() && !sessionSettings.inEffect()) {
             // A real client DOES wait for a response to INSERT BULK itself (confirmed live: no
             // response here hangs both sides -- this server waiting to read the next packet, the
             // client waiting for an ack of this one) before sending the actual
@@ -740,6 +749,7 @@ public final class MssqlWireSessionHandler implements Runnable {
             return;
         }
         boolean mayControlTransaction = false;
+        long rowLimit = 0;
         if (options.mssqlwireNativeBackend()) {
             Matcher fmtOnly = FMTONLY_ON.matcher(sql);
             if (fmtOnly.matches()) {
@@ -750,10 +760,13 @@ public final class MssqlWireSessionHandler implements Runnable {
                 sql = "SELECT * FROM (" + fmtOnly.group(1) + ") AS warp_fmtonly_probe WHERE 1 = 0";
             }
         } else {
-            // A T-SQL SET means nothing to the translated backend: drop the settings Warp may ignore, run what
-            // is left (SET FMTONLY ON's query is only described), or refuse the batch. In native mode SET is
-            // real and reaches the SQL Server backend untouched.
-            TsqlSetBatch set = TsqlSetBatch.analyze(sql);
+            // A T-SQL SET means nothing to the translated backend: drop the settings Warp may ignore, apply the
+            // ones it can to what is left (under SET ROWCOUNT / FMTONLY ON of this or an earlier batch), or refuse
+            // the batch. In native mode SET is real and reaches the SQL Server backend untouched.
+            TsqlSessionSettings.Admission admission =
+                    sessionSettings.admit(TsqlSetBatch.analyze(sql), dynamicSql, calledProcedure);
+            TsqlSetBatch set = admission.batch();
+            rowLimit = admission.rowLimit();
             if (set.kind() == TsqlSetBatch.Kind.REFUSE) {
                 failedStatementLog.record(SourceDialect.SQL_SERVER, sql,
                         FailedStatementLog.FailureType.UNTRANSLATABLE, null, null, set.refusal());
@@ -896,11 +909,12 @@ public final class MssqlWireSessionHandler implements Runnable {
                 TdsTokens.writeReturnValueInt(body, 1, prepareHandleToReturn);
             }
             if (result.isQuery()) {
+                List<List<Object>> rows = TsqlSessionSettings.firstRows(result.rows(), rowLimit);
                 TdsTokens.writeColMetaData(body, result.columns());
-                for (List<Object> row : result.rows()) {
+                for (List<Object> row : rows) {
                     TdsTokens.writeRow(body, row, result.columns());
                 }
-                writeFinalDone(body, viaRpc, TdsTokens.curCmdSelect(), result.rows().size());
+                writeFinalDone(body, viaRpc, TdsTokens.curCmdSelect(), rows.size());
             } else {
 
                 writeFinalDone(body, viaRpc, TdsTokens.curCmdFor(sql), result.updateCount());

@@ -11,12 +11,14 @@ public final class TdsPacket {
 
     private int packetIdCounter = 0;
 
-    public record Message(byte type, byte[] payload) {
+    /** @param resetsConnection the client asks for the session's settings to be reset before this message is handled */
+    public record Message(byte type, byte[] payload, boolean resetsConnection) {
     }
 
     public Message readMessage(DataInputStream in) throws IOException {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         byte firstType = 0;
+        boolean reset = false;
         while (true) {
             byte[] header = new byte[HEADER_LEN];
             in.readFully(header);
@@ -31,13 +33,15 @@ public final class TdsPacket {
             in.readFully(body);
             if (payload.size() == 0) {
                 firstType = type;
+                reset = (status & (TdsPacketType.STATUS_RESET_CONNECTION
+                        | TdsPacketType.STATUS_RESET_CONNECTION_SKIP_TRAN)) != 0;
             }
             payload.write(body);
             if ((status & TdsPacketType.STATUS_EOM) != 0) {
                 break;
             }
         }
-        return new Message(firstType, payload.toByteArray());
+        return new Message(firstType, payload.toByteArray(), reset);
     }
 
     public void writeMessage(OutputStream out, byte type, byte[] payload) throws IOException {

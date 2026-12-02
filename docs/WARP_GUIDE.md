@@ -3169,17 +3169,36 @@ Notes:
   the statement: a write hidden behind a view, an operator, a cast, a function written without parentheses, or a
   user function that shares a built-in's name and is called without a schema is not detected and, as the first
   statement of a transaction, is committed at once.
-* **T-SQL `SET` when Warp translates** (mssqlwire, `emulate` mode). Warp does not apply T-SQL settings to the
-  backend. Settings it may ignore (`NOCOUNT`, the `ANSI_*` options, `XACT_ABORT`, `TEXTSIZE`, `LOCK_TIMEOUT`,
+* **T-SQL `SET` when Warp translates** (mssqlwire, `emulate` mode). The backend is not given T-SQL settings. Settings
+  Warp may ignore (`NOCOUNT`, the `ANSI_*` options, `XACT_ABORT`, `TEXTSIZE`, `LOCK_TIMEOUT`,
   `TRANSACTION ISOLATION LEVEL`, `DATEFORMAT`, `LANGUAGE`, ...) are dropped: a batch made only of them is
-  acknowledged, and in `SET NOCOUNT ON; INSERT ...` the rest runs. `IMPLICIT_TRANSACTIONS` is applied by Warp itself,
-  and the single query under `SET FMTONLY ON` is described without returning rows. The whole batch is refused (error
-  50000, nothing runs) for `NOEXEC`, `PARSEONLY` or `SHOWPLAN_*` switched `ON`, for `SET ROWCOUNT n` followed by other
-  statements, for `SET @variable` and any `SET` Warp does not know, and when transaction statements share such a
-  batch with other statements. Settings are recognised at the start of a batch and after a semicolon. A batch that is
-  only `SET ROWCOUNT n` or `SET FMTONLY ON` is still acknowledged and has no effect on later batches (JDBC
-  `setMaxRows` sends the former), and ignoring `DATEFORMAT`, `LANGUAGE`, `ANSI_NULLS` or an isolation level can change
-  what later statements mean. Bridge and Relay modes send `SET` to the real SQL Server.
+  acknowledged, and in `SET NOCOUNT ON; INSERT ...` the rest runs. `IMPLICIT_TRANSACTIONS`, `ROWCOUNT` and `FMTONLY`
+  are applied by Warp itself (next bullet). The whole batch is refused (error 50000, nothing runs) for `NOEXEC`,
+  `PARSEONLY` or `SHOWPLAN_*` switched `ON`, for `SET ROWCOUNT n` followed by other statements in the same batch, for
+  `SET @variable` and any `SET` Warp does not know, and when transaction statements share such a batch with other
+  statements. Settings are recognised at the start of a batch and after a semicolon. Ignoring `DATEFORMAT`,
+  `LANGUAGE`, `ANSI_NULLS` or an isolation level can change what later statements mean. Bridge and Relay modes send
+  `SET` to the real SQL Server.
+* **`SET ROWCOUNT` and `SET FMTONLY` when Warp translates** (mssqlwire, `emulate` mode). Sent on their own (as JDBC
+  `setMaxRows` sends `SET ROWCOUNT n`), they stay in effect for the session until switched off:
+
+  | While in effect | `SET ROWCOUNT n` | `SET FMTONLY ON` |
+  |---|---|---|
+  | A single query (`SELECT`, `WITH ... SELECT`) | runs; the first `n` rows are returned | described: its columns, no rows |
+  | `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVE TRAN` | run | refused |
+  | `USE` and `SET` | handled as usual | handled as usual |
+  | Anything else: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `SELECT ... INTO`, DDL, `EXEC`, procedure calls (the catalog procedures count as queries), bulk copy | refused | refused |
+
+  A refused batch gets error 50000 and nothing in it runs or takes effect. `SET ROWCOUNT 0` and `SET FMTONLY OFF` end
+  the settings, as does a pooled connection being handed out again (TDS reset-connection flag). As in SQL Server, a
+  setting made inside `sp_executesql` or by a prepared statement ends with that call. Limits of what Warp does: it
+  cuts the result down after reading all of it from the backend, so a row limit saves the backend no work; a function
+  a limited query calls runs as often as without the limit, writes included (SQL Server's own functions cannot write);
+  and a description is the query wrapped as `SELECT * FROM (...) AS warp_fmtonly_probe WHERE 1 = 0`, which a backend
+  may reject (SQL Server does for `ORDER BY` without `TOP` and for `WITH`), in which case the client gets that error.
+  Postgres runs nothing of the wrapped query; MySQL may call the functions in it, so when any registered backend is
+  not Postgres, only a query calling nothing but built-ins Warp knows to be read-only is described, and others are
+  refused (a write hidden behind a view is not detected).
 * **Functions that write, on orawire** (`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`, default `false`). The Oracle JDBC thin
   driver sends the same bytes for a query whether the client's autocommit is on or off, so Warp cannot tell which the
   client wants. By default a `SELECT` that is the first statement of a transaction runs in autocommit, so what its

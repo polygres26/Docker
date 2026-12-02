@@ -8,9 +8,10 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * What to do with a T-SQL batch that begins with {@code SET} when Warp translates for another engine. Warp does not
- * apply T-SQL settings there, so it drops the ones it may ignore. Everything else in the batch runs, or the whole batch
- * is refused: nothing is reported as done that was not.
+ * What to do with a T-SQL batch that begins with {@code SET} when Warp translates for another engine. The backend is
+ * not given T-SQL settings: the ones Warp may ignore are dropped, and {@code ROWCOUNT}, {@code FMTONLY} and {@code
+ * IMPLICIT_TRANSACTIONS} are reported for Warp to apply. Everything else in the batch runs, or the whole batch is
+ * refused: nothing is reported as done that was not.
  *
  * <p>SET statements are read at the start of the batch, where they need no semicolon, and after a semicolon further on.
  * Anywhere else the word may belong to another statement ({@code UPDATE t SET ...}) and is left to the backend, which
@@ -20,8 +21,28 @@ import java.util.regex.Pattern;
  * @param implicitTransactions what the batch switches {@code IMPLICIT_TRANSACTIONS} to, or null if it does not
  * @param droppedBinds positions, among the batch's {@code ?} markers, of those that went with a dropped setting
  * @param refusal why nothing may run, for {@link Kind#REFUSE}
+ * @param ahead what the batch sets {@code ROWCOUNT} and {@code FMTONLY} to ahead of what it runs
+ * @param after what it leaves them at
  */
-record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Integer> droppedBinds, String refusal) {
+record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Integer> droppedBinds, String refusal,
+        Limits ahead, Limits after) {
+
+    /** Each null where the batch does not set it; {@code rowCount} is -1 where the value is not a whole number. */
+    record Limits(Long rowCount, Boolean fmtOnly) {
+        static final Limits UNCHANGED = new Limits(null, null);
+    }
+
+    /** What a batch would have the backend do, as far as a row limit or {@code FMTONLY} cares. */
+    enum Shape {
+        /** Nothing at all, or {@code USE}. */
+        NO_STATEMENT,
+        /** A single query. */
+        QUERY,
+        /** Only transaction statements. */
+        TRANSACTION,
+        /** Anything else, a write included. */
+        OTHER
+    }
 
     enum Kind {
         /** Does not begin with SET: handled like any other batch. */
@@ -50,8 +71,14 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
 
     private static final Set<String> STATISTICS = Set.of("io", "profile", "time", "xml");
 
-    private static final String ROW_LIMIT =
-            "SET ROWCOUNT limits the statements after it and Warp cannot apply it; use TOP instead";
+    private static final String ROW_LIMIT = "SET ROWCOUNT shares this batch with other statements, which Warp cannot "
+            + "limit; send it on its own ahead of a query, or use TOP";
+
+    /** Words T-SQL reserves that change something or start another statement. */
+    private static final Set<String> NOT_IN_A_QUERY = Set.of("alter", "backup", "begin", "bulk", "commit", "create",
+            "dbcc", "declare", "delete", "deny", "drop", "exec", "execute", "grant", "insert", "into", "kill", "merge",
+            "reconfigure", "restore", "revoke", "rollback", "save", "set", "shutdown", "truncate", "update",
+            "updatetext", "use", "writetext");
 
     private static final Pattern STARTS_WITH_SET = Pattern.compile("^\\s*set\\b", Pattern.CASE_INSENSITIVE);
 
@@ -72,8 +99,8 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
         BitSet dropped = new BitSet(size);
         dropped.set(0, i);
         Boolean implicit = null;
-        boolean describe = false;
-        String rowLimit = null;
+        Boolean fmtOnly = null;
+        Long rowCount = null;
         while (i < size && (t.get(i).is("set") || t.get(i).is(";"))) {
             if (t.get(i).is(";")) {
                 dropped.set(i++);
@@ -90,20 +117,24 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
                 implicit = setting.on;
             }
             if (setting.flags.contains("fmtonly")) {
-                describe = setting.on;
+                fmtOnly = setting.on;
             }
             if (setting.rowCount != null) {
-                rowLimit = setting.rowCount.equals("0") ? null : setting.rowCount;
+                rowCount = setting.rowCount;
             }
             dropped.set(i, setting.end);
             i = setting.end;
         }
+        Limits ahead = new Limits(rowCount, fmtOnly);
         if (i == size) {
-            return new TsqlSetBatch(Kind.SETTINGS_ONLY, "", implicit, Set.of(), null);
+            return new TsqlSetBatch(Kind.SETTINGS_ONLY, "", implicit, Set.of(), null, ahead, ahead);
         }
-        if (rowLimit != null) {
+        if (rowCount != null && rowCount != 0) {
             return refuse(ROW_LIMIT);
         }
+        boolean describe = Boolean.TRUE.equals(fmtOnly);
+        Long rowCountAfter = rowCount;
+        Boolean fmtOnlyAfter = fmtOnly;
 
         // The rest: settings after a semicolon go too, as does the SET FMTONLY OFF that closes a described query.
         int depth = 0;
@@ -131,8 +162,14 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
             if (setting.on && setting.flags.contains("fmtonly")) {
                 return refuse("SET FMTONLY ON is only supported ahead of the other statements in a batch");
             }
-            if (setting.rowCount != null && !setting.rowCount.equals("0")) {
-                return refuse(ROW_LIMIT);
+            if (setting.rowCount != null) {
+                if (setting.rowCount != 0) {
+                    return refuse(ROW_LIMIT);
+                }
+                rowCountAfter = setting.rowCount;
+            }
+            if (setting.flags.contains("fmtonly")) {
+                fmtOnlyAfter = false;
             }
             dropped.set(j, setting.end);
             j = setting.end - 1;
@@ -152,17 +189,13 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
         while (!rest.isEmpty() && rest.get(rest.size() - 1).is(";")) {
             rest.remove(rest.size() - 1);
         }
+        Limits after = new Limits(rowCountAfter, fmtOnlyAfter);
         if (describe) {
-            boolean oneQuery = !rest.isEmpty() && (is(rest, 0, "select") || is(rest, 0, "with") || is(rest, 0, "("))
-                    && rest.stream().noneMatch(token -> token.is(";"));
-            if (!oneQuery) {
+            if (shape(rest) != Shape.QUERY) {
                 return refuse("SET FMTONLY ON can only describe a single SELECT here, and nothing under it may run");
             }
-            for (int j = size - 1; j >= 0 && (t.get(j).is(";") || dropped.get(j)); j--) {
-                dropped.set(j);
-            }
-            String query = "SELECT * FROM (" + without(sql, t, dropped) + "\n) AS warp_fmtonly_probe WHERE 1 = 0";
-            return new TsqlSetBatch(Kind.DESCRIBE, query, implicit, binds(t, dropped), null);
+            return new TsqlSetBatch(Kind.DESCRIBE, description(sql, t, dropped), implicit, binds(t, dropped), null,
+                    ahead, after);
         }
         if (controlsTransaction(rest)) {
             if (!isOneTransactionStatement(rest)) {
@@ -170,9 +203,76 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
             }
             StringBuilder words = new StringBuilder();
             rest.forEach(token -> words.append(words.isEmpty() ? "" : " ").append(token.text));
-            return new TsqlSetBatch(Kind.TRANSACTION, words.toString(), implicit, binds(t, dropped), null);
+            return new TsqlSetBatch(Kind.TRANSACTION, words.toString(), implicit, binds(t, dropped), null, ahead,
+                    after);
         }
-        return new TsqlSetBatch(Kind.RUN, without(sql, t, dropped), implicit, binds(t, dropped), null);
+        return new TsqlSetBatch(Kind.RUN, without(sql, t, dropped), implicit, binds(t, dropped), null, ahead, after);
+    }
+
+    static Shape shapeOf(String sql) {
+        List<Token> t = tokenize(sql);
+        return t == null ? Shape.OTHER : shape(t);
+    }
+
+    /** This batch, a single query, turned into one that returns its columns and none of its rows. */
+    TsqlSetBatch described() {
+        List<Token> t = tokenize(sql);
+        BitSet dropped = new BitSet(t.size());
+        for (int i = 0; i < t.size() && t.get(i).is(";"); i++) {
+            dropped.set(i);
+        }
+        return new TsqlSetBatch(Kind.DESCRIBE, description(sql, t, dropped), implicitTransactions, droppedBinds, null,
+                ahead, after);
+    }
+
+    private static String description(String sql, List<Token> t, BitSet dropped) {
+        for (int i = t.size() - 1; i >= 0 && (t.get(i).is(";") || dropped.get(i)); i--) {
+            dropped.set(i);
+        }
+        return "SELECT * FROM (" + without(sql, t, dropped) + "\n) AS warp_fmtonly_probe WHERE 1 = 0";
+    }
+
+    private static Shape shape(List<Token> all) {
+        int from = 0;
+        int to = all.size();
+        while (from < to && all.get(from).is(";")) {
+            from++;
+        }
+        while (to > from && all.get(to - 1).is(";")) {
+            to--;
+        }
+        List<Token> t = all.subList(from, to);
+        if (t.isEmpty() || is(t, 0, "use") && isName(t, 1) && t.size() == 2) {
+            return Shape.NO_STATEMENT;
+        }
+        if ((is(t, 0, "select") || is(t, 0, "with") || is(t, 0, "("))
+                && t.stream().noneMatch(token -> token.is(";") || isNotInAQuery(token))) {
+            return Shape.QUERY;
+        }
+        return isOnlyTransactionStatements(t) ? Shape.TRANSACTION : Shape.OTHER;
+    }
+
+    private static boolean isNotInAQuery(Token token) {
+        return token.type == Type.WORD && NOT_IN_A_QUERY.contains(token.text.toLowerCase(Locale.ROOT));
+    }
+
+    /** True if {@code t} holds nothing but the words of transaction statements, their names and the {@code
+     * @@TRANCOUNT} conditions drivers put around them. */
+    private static boolean isOnlyTransactionStatements(List<Token> t) {
+        boolean any = false;
+        for (int i = 0; i < t.size(); i++) {
+            String word = word(t, i);
+            boolean verb = word.equals("begin") || word.equals("commit") || word.equals("rollback")
+                    || word.equals("save");
+            boolean name = i > 0 && isTran(t, i - 1) && isName(t, i) && !isNotInAQuery(t.get(i));
+            if (!(verb || name || isTran(t, i) || Set.of("if", "end", "work", "distributed", "@@trancount").contains(word)
+                    || !word.isEmpty() && word.chars().allMatch(Character::isDigit)
+                    || t.get(i).is("=") || t.get(i).is(">") || t.get(i).is("<") || t.get(i).is(";"))) {
+                return false;
+            }
+            any |= verb;
+        }
+        return any;
     }
 
     /** {@code values} without those that belonged to dropped settings. */
@@ -190,11 +290,12 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
     }
 
     private static TsqlSetBatch notSet(String sql) {
-        return new TsqlSetBatch(Kind.NOT_SET, sql, null, Set.of(), null);
+        return new TsqlSetBatch(Kind.NOT_SET, sql, null, Set.of(), null, Limits.UNCHANGED, Limits.UNCHANGED);
     }
 
-    private static TsqlSetBatch refuse(String why) {
-        return new TsqlSetBatch(Kind.REFUSE, "", null, Set.of(), "Warp did not run this batch: " + why + ".");
+    static TsqlSetBatch refuse(String why) {
+        return new TsqlSetBatch(Kind.REFUSE, "", null, Set.of(), "Warp did not run this batch: " + why + ".",
+                Limits.UNCHANGED, Limits.UNCHANGED);
     }
 
     private static TsqlSetBatch unknown(String sql, List<Token> t, int set) {
@@ -213,8 +314,8 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
      *
      * @param end the index of the token after it
      * @param flags the options of an {@code ON | OFF} statement, else empty
-     * @param rowCount the value of {@code SET ROWCOUNT}, else null */
-    private record Setting(int end, List<String> flags, boolean on, String rowCount) {
+     * @param rowCount the value of {@code SET ROWCOUNT}, -1 if it is not a whole number; else null */
+    private record Setting(int end, List<String> flags, boolean on, Long rowCount) {
 
         boolean stopsExecution() {
             return on && flags.stream().anyMatch(NOT_RUNNING_FLAGS::contains);
@@ -244,7 +345,11 @@ record TsqlSetBatch(Kind kind, String sql, Boolean implicitTransactions, Set<Int
                 return ignorable(afterNumber(t, i + 1));
             case "rowcount": {
                 int end = afterNumber(t, i + 1);
-                return end < 0 ? null : new Setting(end, List.of(), false, t.get(end - 1).text);
+                if (end < 0) {
+                    return null;
+                }
+                String value = end == i + 2 ? t.get(i + 1).text : "";
+                return new Setting(end, List.of(), false, value.matches("\\d{1,18}") ? Long.parseLong(value) : -1L);
             }
             case "deadlock_priority":
                 return ignorable(is(t, i + 1, "low") || is(t, i + 1, "normal") || is(t, i + 1, "high")

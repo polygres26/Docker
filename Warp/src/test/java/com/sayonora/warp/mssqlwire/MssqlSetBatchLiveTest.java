@@ -4,8 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.microsoft.sqlserver.jdbc.SQLServerBulkCopy;
+import com.microsoft.sqlserver.jdbc.SQLServerConnectionPoolDataSource;
 import com.sayonora.warp.testsupport.RealPostgres;
 import com.sayonora.warp.testsupport.WarpProcess;
+import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -14,16 +17,20 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import javax.sql.PooledConnection;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 /**
  * A batch that begins with {@code SET} through the real SQL Server JDBC driver on mssqlwire (translated mode) against a
  * real Postgres. Warp acknowledged any such batch as a success without running it, so
- * {@code SET NOCOUNT ON; INSERT ...} reported success and wrote nothing. Only a batch made up entirely of settings Warp
- * may ignore may be answered that way; everything else in it must run, or the client must be told why it did not.
+ * {@code SET NOCOUNT ON; INSERT ...} reported success and wrote nothing. Only a batch made up entirely of settings may
+ * be answered that way; everything else in it must run, or the client must be told why it did not. {@code SET ROWCOUNT}
+ * and {@code SET FMTONLY} sent on their own were acknowledged and forgotten, so what came after ran unlimited, or for
+ * real: they must hold for the session.
  */
 class MssqlSetBatchLiveTest {
 
@@ -35,6 +42,7 @@ class MssqlSetBatchLiveTest {
         pg = RealPostgres.start();
         try (Connection c = direct()) {
             run(c, "CREATE TABLE sb_log (n int)");
+            run(c, "CREATE TABLE sb_bulk (name varchar(50))");
             run(c, "CREATE FUNCTION sb_add(v int) RETURNS int LANGUAGE sql AS $$ INSERT INTO sb_log VALUES (v) RETURNING n $$");
         }
         warp = WarpProcess.builder()
@@ -62,6 +70,7 @@ class MssqlSetBatchLiveTest {
     void empty() throws SQLException {
         try (Connection c = direct()) {
             run(c, "DELETE FROM sb_log");
+            run(c, "DELETE FROM sb_bulk");
         }
     }
 
@@ -309,6 +318,243 @@ class MssqlSetBatchLiveTest {
             st.setMaxRows(1);
             st.setMaxFieldSize(10);
             assertEquals(1, single(st.executeQuery("SELECT 1")));
+        }
+    }
+
+    private static final String ALL_QUERY = "SELECT n FROM sb_log ORDER BY n";
+    private static final List<Integer> SEEDED = List.of(1, 2, 3, 4, 5);
+
+    private static void seed() throws SQLException {
+        try (Connection c = direct()) {
+            run(c, "INSERT INTO sb_log SELECT generate_series(1, 5)");
+        }
+    }
+
+    private static List<Integer> rows(ResultSet rs) throws SQLException {
+        try (rs) {
+            List<Integer> rows = new ArrayList<>();
+            while (rs.next()) {
+                rows.add(rs.getInt(1));
+            }
+            return rows;
+        }
+    }
+
+    private static void describes(ResultSet rs, String what) throws SQLException {
+        try (rs) {
+            assertEquals("n", rs.getMetaData().getColumnName(1), what);
+            assertTrue(!rs.next(), what + ": no rows");
+        }
+    }
+
+    /** {@code action} fails with an error naming {@code setting}, and the table is as it was seeded. */
+    private static void refused(String what, String setting, Executable action) throws SQLException {
+        SQLException e = assertThrows(SQLException.class, action, what);
+        assertTrue(e.getMessage().contains(setting), what + " -> " + e.getMessage());
+        assertEquals(SEEDED, committed(), what);
+        try (Connection c = direct(); Statement st = c.createStatement()) {
+            assertEquals(0, single(st.executeQuery("SELECT count(*) FROM pg_tables WHERE tablename = 'sb_copy'")), what);
+        }
+    }
+
+    /** One row into {@code sb_bulk} over the bulk copy protocol. */
+    private static void bulkCopyIn(Connection c) throws SQLException {
+        try (Connection source = direct();
+                Statement st = source.createStatement();
+                ResultSet rs = st.executeQuery("SELECT CAST('bulk' AS varchar(50)) AS name");
+                SQLServerBulkCopy bulk = new SQLServerBulkCopy(c)) {
+            bulk.setDestinationTableName("sb_bulk");
+            bulk.writeToServer(rs);
+        }
+    }
+
+    private static int bulkRows() throws SQLException {
+        try (Connection c = direct(); Statement st = c.createStatement()) {
+            return single(st.executeQuery("SELECT count(*) FROM sb_bulk"));
+        }
+    }
+
+    @Test
+    void aRowLimitSetOnItsOwnCapsTheQueriesAfterIt() throws Exception {
+        seed();
+        try (Connection c = connect(); Statement st = c.createStatement()) {
+            run(c, "SET ROWCOUNT 2");
+            assertEquals(List.of(1, 2), rows(st.executeQuery(ALL_QUERY)));
+            assertEquals(List.of(1, 2), rows(st.executeQuery("SET NOCOUNT ON; " + ALL_QUERY + ";")));
+            assertEquals(List.of(1, 2), rows(st.executeQuery("sp_executesql N'" + ALL_QUERY + "'")));
+            // sp_executesql, then sp_prepexec and sp_execute
+            try (PreparedStatement ps = c.prepareStatement("SELECT n FROM sb_log WHERE n > ? ORDER BY n")) {
+                for (int i = 0; i < 4; i++) {
+                    ps.setInt(1, 1);
+                    assertEquals(List.of(2, 3), rows(ps.executeQuery()), "execution " + i);
+                }
+            }
+            run(c, "SET ROWCOUNT 0");
+            assertEquals(SEEDED, rows(st.executeQuery(ALL_QUERY)));
+            // a batch may lift the limit ahead of what it runs, or after it
+            run(c, "SET ROWCOUNT 3");
+            assertEquals(SEEDED, rows(st.executeQuery("SET ROWCOUNT 0 " + ALL_QUERY)));
+            run(c, "SET ROWCOUNT 3");
+            assertEquals(List.of(1, 2, 3), rows(st.executeQuery("SET NOCOUNT ON; " + ALL_QUERY + "; SET ROWCOUNT 0")));
+            assertEquals(SEEDED, rows(st.executeQuery(ALL_QUERY)));
+        }
+    }
+
+    /** mssql-jdbc sends {@code SET ROWCOUNT n} on its own whenever the next statement's limit differs. */
+    @Test
+    void setMaxRowsLimitsQueries() throws Exception {
+        seed();
+        try (Connection c = connect(); Statement two = c.createStatement(); Statement unlimited = c.createStatement()) {
+            two.setMaxRows(2);
+            assertEquals(List.of(1, 2), rows(two.executeQuery(ALL_QUERY)));
+            assertEquals(SEEDED, rows(unlimited.executeQuery(ALL_QUERY)));
+            try (PreparedStatement ps = c.prepareStatement(ALL_QUERY)) {
+                ps.setMaxRows(3);
+                for (int i = 0; i < 4; i++) {
+                    assertEquals(List.of(1, 2, 3), rows(ps.executeQuery()), "execution " + i);
+                }
+            }
+            // commit and autocommit are not statements a limit touches
+            c.setAutoCommit(false);
+            assertEquals(List.of(1, 2), rows(two.executeQuery(ALL_QUERY)));
+            c.commit();
+            c.setAutoCommit(true);
+            // executeUpdate drops the limit first, and so does bulk copy's own look at the table
+            assertEquals(5, two.executeUpdate("UPDATE sb_log SET n = n"));
+            assertEquals(List.of(1, 2), rows(two.executeQuery(ALL_QUERY)));
+            bulkCopyIn(c);
+            assertEquals(1, bulkRows());
+        }
+    }
+
+    @Test
+    void underARowLimitNothingButAQueryRuns() throws Exception {
+        seed();
+        try (Connection c = connect(); Statement st = c.createStatement()) {
+            run(c, "SET ROWCOUNT 1000");
+            for (String sql : new String[] {"DELETE FROM sb_log", "UPDATE sb_log SET n = 0",
+                    "INSERT INTO sb_log VALUES (9)", "SELECT n INTO sb_copy FROM sb_log",
+                    "WITH x AS (SELECT 1 AS a) DELETE FROM sb_log", "SET NOCOUNT ON; DELETE FROM sb_log",
+                    "sp_executesql N'DELETE FROM sb_log'", "EXEC sb_add 9", "SELECT 1 EXEC sb_add 9",
+                    "BEGIN TRAN DELETE FROM sb_log COMMIT TRAN", "TRUNCATE TABLE sb_log"}) {
+                refused(sql, "ROWCOUNT", () -> st.executeUpdate(sql));
+            }
+            try (PreparedStatement ps = c.prepareStatement("DELETE FROM sb_log WHERE n > ?")) {
+                for (int i = 0; i < 3; i++) {
+                    ps.setInt(1, 0);
+                    refused("prepared DELETE " + i, "ROWCOUNT", ps::executeUpdate);
+                }
+            }
+            try (CallableStatement cs = c.prepareCall("{call sb_add(?)}")) {
+                cs.setInt(1, 9);
+                refused("procedure call", "ROWCOUNT", cs::execute);
+            }
+            refused("bulk copy", "ROWCOUNT", () -> bulkCopyIn(c));
+            assertEquals(0, bulkRows());
+            // transactions are not limited
+            run(c, "BEGIN TRAN");
+            run(c, "ROLLBACK TRAN");
+            c.setAutoCommit(false);
+            c.commit();
+            c.setAutoCommit(true);
+            run(c, "SET ROWCOUNT 0");
+            assertEquals(5, st.executeUpdate("DELETE FROM sb_log"), "the limit is off again");
+        }
+        seed();
+        // execute(), unlike executeUpdate(), keeps the statement's limit
+        try (Connection c = connect(); Statement st = c.createStatement()) {
+            st.setMaxRows(1);
+            refused("execute with setMaxRows", "ROWCOUNT", () -> st.execute("DELETE FROM sb_log"));
+        }
+    }
+
+    @Test
+    void fmtOnlySetOnItsOwnDescribesUntilItIsSwitchedOff() throws Exception {
+        seed();
+        try (Connection c = connect(); Statement st = c.createStatement()) {
+            run(c, "SET FMTONLY ON");
+            for (String query : new String[] {"SELECT n FROM sb_log", ALL_QUERY + ";",
+                    "SET NOCOUNT ON; SELECT n FROM sb_log", "SELECT sb_add(9) AS n", "SELECT n FROM sb_add(9) AS f(n)"}) {
+                describes(st.executeQuery(query), query);
+                assertEquals(SEEDED, committed(), query);
+            }
+            try (PreparedStatement ps = c.prepareStatement("SELECT n FROM sb_log WHERE n > ?")) {
+                for (int i = 0; i < 4; i++) {
+                    ps.setInt(1, 0);
+                    describes(ps.executeQuery(), "execution " + i);
+                }
+            }
+            for (String sql : new String[] {"INSERT INTO sb_log VALUES (9)", "DELETE FROM sb_log",
+                    "SET NOCOUNT ON; DELETE FROM sb_log", "sp_executesql N'INSERT INTO sb_log VALUES (9)'",
+                    "EXEC sb_add 9", "SELECT n INTO sb_copy FROM sb_log", "BEGIN TRAN",
+                    "IF @@TRANCOUNT > 0 COMMIT TRAN"}) {
+                refused(sql, "FMTONLY", () -> st.executeUpdate(sql));
+            }
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO sb_log VALUES (?)")) {
+                for (int i = 0; i < 3; i++) {
+                    ps.setInt(1, 9);
+                    refused("prepared INSERT " + i, "FMTONLY", ps::executeUpdate);
+                }
+            }
+            try (CallableStatement cs = c.prepareCall("{call sb_add(?)}")) {
+                cs.setInt(1, 9);
+                refused("procedure call", "FMTONLY", cs::execute);
+            }
+            refused("bulk copy", "FMTONLY", () -> bulkCopyIn(c));
+            assertEquals(0, bulkRows());
+            run(c, "SET FMTONLY OFF");
+            assertEquals(SEEDED, rows(st.executeQuery(ALL_QUERY)));
+            // left on by a batch that also asked for a description, until a batch switches it off ahead of its query
+            describes(st.executeQuery("SET FMTONLY ON SELECT n FROM sb_log"), "same batch");
+            refused("after the batch", "FMTONLY", () -> st.executeUpdate("DELETE FROM sb_log"));
+            assertEquals(SEEDED, rows(st.executeQuery("SET FMTONLY OFF " + ALL_QUERY)));
+            assertEquals(1, st.executeUpdate("INSERT INTO sb_log VALUES (6)"));
+        }
+    }
+
+    /** SQL Server restores a setting when the dynamic SQL that made it returns. */
+    @Test
+    void aSettingMadeInDynamicSqlEndsWithIt() throws Exception {
+        seed();
+        try (Connection c = connect(); Statement st = c.createStatement()) {
+            for (String setting : new String[] {"SET ROWCOUNT 1", "SET FMTONLY ON"}) {
+                try (PreparedStatement ps = c.prepareStatement(setting)) {
+                    for (int i = 0; i < 3; i++) {
+                        ps.execute();
+                    }
+                }
+                run(c, "sp_executesql N'" + setting + "'");
+                assertEquals(SEEDED, rows(st.executeQuery(ALL_QUERY)), setting);
+            }
+            run(c, "SET ROWCOUNT 2");
+            run(c, "sp_executesql N'SET ROWCOUNT 0'");
+            assertEquals(List.of(1, 2), rows(st.executeQuery(ALL_QUERY)), "the session's own limit stays");
+        }
+    }
+
+    /** A pool hands a connection out again with TDS's reset flag, and the driver then takes the limit to be gone. */
+    @Test
+    void aReusedPooledConnectionStartsWithoutThem() throws Exception {
+        seed();
+        SQLServerConnectionPoolDataSource source = new SQLServerConnectionPoolDataSource();
+        source.setURL("jdbc:sqlserver://localhost:" + warp.port("mssqlwire")
+                + ";encrypt=false;trustServerCertificate=true;databaseName=" + pg.database());
+        PooledConnection pooled = source.getPooledConnection(pg.username(), pg.password());
+        try {
+            try (Connection c = pooled.getConnection(); Statement st = c.createStatement()) {
+                st.setMaxRows(1);
+                assertEquals(List.of(1), rows(st.executeQuery(ALL_QUERY)));
+            }
+            try (Connection c = pooled.getConnection(); Statement st = c.createStatement()) {
+                assertEquals(SEEDED, rows(st.executeQuery(ALL_QUERY)));
+                run(c, "SET FMTONLY ON");
+            }
+            try (Connection c = pooled.getConnection(); Statement st = c.createStatement()) {
+                assertEquals(1, st.executeUpdate("INSERT INTO sb_log VALUES (6)"));
+                assertEquals(List.of(1, 2, 3, 4, 5, 6), committed());
+            }
+        } finally {
+            pooled.close();
         }
     }
 
