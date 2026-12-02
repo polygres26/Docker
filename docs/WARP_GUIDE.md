@@ -450,7 +450,10 @@ qualifier needed anywhere), and the router picks the real fastest path per state
   **Atomicity.** A write that runs on several shards (a broadcast UPDATE/DELETE or a split INSERT) gets one XA branch per shard and is prepared and
   committed with two-phase commit, using the same coordinator and durable recovery log as a client transaction, so either every shard applies it or none does,
   and a crash between prepare and commit is finished at the next start. Inside a client transaction the branches are the transaction's own and the client's
-  COMMIT or ROLLBACK decides all of them (the old refusal `ERR_SHARD_WRITE_IN_TRANSACTION` is gone). Where the shards cannot do two-phase commit
+  COMMIT or ROLLBACK decides all of them (the old refusal `ERR_SHARD_WRITE_IN_TRANSACTION` is gone). A write that fails
+  after some shards have already run it leaves the transaction able only to roll back. A shard that cannot start an XA
+  branch at all (SQL Server without the procedures) can be a client transaction's only routed backend: a write to that one
+  shard works, a write that needs a second one is refused (`ERR_XA_CANNOT_SPAN`). Where the shards cannot do two-phase commit
   (PostgreSQL with `max_prepared_transactions=0`, Oracle without the `DBA_2PC_PENDING`/`PENDING_TRANS$`/`DBMS_SYSTEM` grants, SQL Server without the `sqljdbc_xa`
   procedures) Warp falls back, with a one-time WARN per table, to **commit-last**: the statement runs on every shard in an open local transaction, every shard is
   rolled back if any rejects it, and the shards are then committed one after another. What remains is a failure while committing the second or a later shard,
@@ -462,7 +465,8 @@ qualifier needed anywhere), and the router picks the real fastest path per state
   ready, one added to a table), and the endpoint always reads live. Live-verified on Postgres only (setting 50 versus 0); the other engines' probes are unit-tested but not run against a real server. **Reads inside a write**: each shard sees only its own rows, so an `UPDATE`/`DELETE` that also reads another sharded table, or the
   same one twice (a join, `FROM`/`USING`, a subquery), is refused (`ERR_SHARD_WRITE_READS_SHARDED`); other tables are assumed to be present in full on every shard.
   Live-verified: Postgres and MySQL (2PC, with replicas and failovers), Oracle Free 23ai (2PC, grants applied); SQL Server 2022 on Linux has no XA support in a stock
-  container, so there the commit-last fallback was verified and client transactions that need XA were not. Shard groups are homogeneous, so mixed-engine shards
+  container, so there the commit-last fallback was verified. Client transactions over two shards on a SQL Server without
+  XA (Azure SQL Edge) are verified to be refused with nothing written (`BackendTransactionEnginesLiveTest`). Shard groups are homogeneous, so mixed-engine shards
   were not tested. An Oracle multi-row `VALUES` insert needs Oracle 23ai or newer (the table value constructor); Warp now retries it without generated-key
   retrieval, which that form does not allow. An `UPDATE` that assigns the shard key is refused
   (`ERR_SHARD_KEY_UPDATE`) because the row would have to move to another shard: delete it and insert it again. Before this, an unkeyed write went to the
@@ -654,8 +658,11 @@ along the way — this project's own established discipline, not a claim taken o
   out explicitly for anyone deploying this for real.
 - Those prerequisites are for a transaction that spans **two or more** routed backends. One that reaches a single routed
   backend is committed in one phase, without a prepare, so it works on a Postgres left at
-  `max_prepared_transactions=0` (before this was fixed, every such transaction failed at `COMMIT`). Verified on Postgres
-  and MySQL (`BackendTransactionLiveTest`), not on Oracle or SQL Server.
+  `max_prepared_transactions=0` (before this was fixed, every such transaction failed at `COMMIT`). A SQL Server that
+  cannot even start an XA branch (no `sqljdbc_xa` procedures) is held in an ordinary local transaction instead, and then
+  must be the transaction's only routed backend (before this was fixed, every routed transaction on it failed). Verified
+  on Postgres and MySQL (`BackendTransactionLiveTest`), and on Oracle Free 23 and Azure SQL Edge without XA
+  (`BackendTransactionEnginesLiveTest`).
 
 **MongoDB was attempted and reverted — a real, unresolved blocker, not started work.** MongoDB
 isn't JDBC/SQL at all, so the JDBC-based approach above doesn't apply; the real path tried was
@@ -2416,13 +2423,17 @@ backend's connection; on other backends each statement outside a transaction use
 **Transactions on routed backends** (connect-time routes, backend sets and router rules; pgwire, mywire, mssqlwire,
 orawire). A client's transaction covers the statements that leave the default backend too: Warp opens one XA branch per
 backend at the first statement that needs it, and the client's `COMMIT`/`ROLLBACK` (or disconnect, which rolls back) ends
-them all. One routed backend is committed in one phase; two or more need two-phase commit (§4.4). The default backend's
-own connection is committed first and on its own, so a transaction that writes there **and** on a routed backend is not
-atomic across the two. orawire opens the branch at the first statement of a transaction that is not a plain read (see
+them all. One routed backend is committed in one phase; two or more need two-phase commit (§4.4). A backend that cannot
+start an XA branch (a SQL Server without the JDBC XA procedures, which a stock SQL Server on Linux and Azure SQL Edge are)
+gets an ordinary local transaction and has to be the only routed backend in it: the statement that would add another is
+refused (`ERR_XA_CANNOT_SPAN`), whichever of the two came first. The default backend's own connection is committed first
+and on its own, so a transaction that writes there **and** on a routed backend is not atomic across the two. These
+transaction connections are not pooled: Warp opens a new backend connection for every routed transaction. orawire opens the branch at the first statement of a transaction that is not a plain read (see
 `WARP_ORAWIRE_HOLD_FUNCTION_WRITES`); DDL commits what is pending and runs outside the branch, as on Oracle; and, as on
 its default backend, a failed statement rolls the whole transaction back. Verified with each protocol's JDBC driver
-against MySQL and Postgres backends reached by connect-time route and by schema router rule
-(`BackendTransactionLiveTest`); not through a backend set of several members, nor against routed Oracle or SQL Server.
+against backends reached by connect-time route and by schema router rule: MySQL and Postgres
+(`BackendTransactionLiveTest`), Oracle Free 23 and Azure SQL Edge (`BackendTransactionEnginesLiveTest`). Not run through a
+backend set of several members, against a full SQL Server, or against a SQL Server with XA installed.
 
 **Multiplexing (`WARP_MULTIPLEX_SESSIONS`).** The session lease only ever holds the *default* backend's connection; other
 backends always use per-statement pooled connections or the session's transaction map, so nothing is shared between
@@ -2632,11 +2643,12 @@ on the backend. An isolation level the session sets keeps its connection until d
 backend connection dies with a transaction on it, Warp closes the client's connection. A held connection counts
 against `WARP_POOL_MAX_SIZE`, so size that for concurrent open transactions. Other session state (`USE`, session
 variables, temporary tables, `LOCK TABLES`, SQL Server `SET` options) is **not** kept from one statement to the next
-outside a transaction. On SQL Server a batch that opens a transaction and also does other things
-(`BEGIN TRAN; INSERT ...`) is still sent as a prepared batch, for which SQL Server can be expected to raise error 266;
-send the `BEGIN TRAN` on its own. TDS transaction-manager requests (.NET's `SqlConnection.BeginTransaction`) are not supported. Verified
-against MySQL with Connector/J (`BackendTransactionLiveTest`); the SQL Server side has **not** been run against a real
-SQL Server.
+outside a transaction. A batch that opens a transaction and also does other things (`BEGIN TRAN; INSERT ...`) is
+rejected by Warp's firewall as a stacked query; send the `BEGIN TRAN` on its own. (With stacked queries allowed it would
+go to SQL Server as one prepared batch, which can be expected to raise error 266; not run.) TDS transaction-manager
+requests (.NET's `SqlConnection.BeginTransaction`) are not supported. Verified with Connector/J against MySQL
+(`BackendTransactionLiveTest`) and with mssql-jdbc against Azure SQL Edge (`BackendTransactionEnginesLiveTest`), not
+against a full SQL Server. The same test covers `COMMIT` and `ROLLBACK` through orawire Bridge on Oracle Free 23.
 
 Bridge mode's client-facing login is always a SEPARATE credential from its backend pool's: the
 client authenticates against Warp's own `CredentialStore` (`WARP_AUTH_USER`/`WARP_AUTH_PASSWORD`,
@@ -2980,7 +2992,8 @@ along with the rest of the cache.
 undoes what a function called from a `SELECT` (or a SQL Server `EXEC`) wrote, also when that call is the
 first thing the transaction does (limits under *Connection multiplexing*; verified against a Postgres
 backend, `FunctionWriteTransactionLiveTest`, and against routed MySQL and Postgres backends and mywire Bridge on
-MySQL, `BackendTransactionLiveTest`). **orawire does not by default:** with autocommit off, such a
+MySQL, `BackendTransactionLiveTest`; for a writing procedure, mssqlwire Bridge on Azure SQL Edge,
+`BackendTransactionEnginesLiveTest`). **orawire does not by default:** with autocommit off, such a
 `SELECT` issued before any other write of the transaction is committed immediately. See
 `WARP_ORAWIRE_HOLD_FUNCTION_WRITES` under *Connection multiplexing*.
 

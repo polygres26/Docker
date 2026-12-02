@@ -1,9 +1,14 @@
 package com.sayonora.warp.xa;
 
 import com.sayonora.warp.core.BackendTarget;
+import com.sayonora.warp.core.ErrorCatalog;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import javax.transaction.xa.XAException;
 import javax.transaction.xa.XAResource;
 import javax.transaction.xa.Xid;
@@ -13,6 +18,14 @@ import org.slf4j.LoggerFactory;
 public final class XaTransaction {
 
     private static final Logger log = LoggerFactory.getLogger(XaTransaction.class);
+
+    // Backends found unable to start an XA branch, and when. Finding out costs a connection, so it is not repeated for
+    // every transaction; it is looked at again after a minute, as XA procedures can be installed at any time.
+    private static final Map<String, Long> WITHOUT_XA = new ConcurrentHashMap<>();
+    private static final long XA_RETRY_NANOS = TimeUnit.SECONDS.toNanos(60);
+
+    // The backend whose branch is an ordinary local transaction, or null.
+    private String localBackend;
 
     private List<XAResource> resources;
     private List<Xid> branchXids;
@@ -60,6 +73,61 @@ public final class XaTransaction {
 
     public boolean hasBranches() {
         return !resources.isEmpty();
+    }
+
+    /**
+     * Opens this transaction's branch on {@code target} and returns the connection its statements run on. A backend that
+     * cannot start an XA branch can still be the only one the transaction reaches: its part is then an ordinary local
+     * transaction, committed in the same single phase a lone XA branch would be, and no other backend can join.
+     */
+    public Connection enlist(BackendTarget target) throws SQLException {
+        if (localBackend != null) {
+            throw cannotSpan(localBackend, target.name(), null);
+        }
+        String key = target.jdbcUrl() + "|" + target.user();
+        Long found = WITHOUT_XA.get(key);
+        SQLException noXa = null;
+        if (found == null || System.nanoTime() - found > XA_RETRY_NANOS) {
+            XaBackendFactory.XaBranch branch = XaBackendFactory.open(target);
+            try {
+                addBranch(target, branch.resource());
+                WITHOUT_XA.remove(key);
+                return branch.connection();
+            } catch (SQLException e) {
+                noXa = e;
+                try {
+                    branch.connection().close();
+                } catch (SQLException closeFailed) {
+                    e.addSuppressed(closeFailed);
+                }
+            }
+        }
+        if (hasBranches()) {
+            throw cannotSpan(target.name(), branchBackendNames.get(0), noXa);
+        }
+        Connection local = target.open();
+        try {
+            local.setAutoCommit(false);
+            addBranch(target, new LocalTransactionResource(local));
+        } catch (SQLException e) {
+            local.close();
+            throw e;
+        }
+        localBackend = target.name();
+        if (noXa != null && WITHOUT_XA.put(key, System.nanoTime()) == null) {
+            log.warn("xa: backend {} cannot start an XA branch ({}). A transaction that uses only this backend runs as a "
+                    + "local transaction; one that also uses another routed backend is refused.", target.name(),
+                    noXa.getMessage());
+        }
+        return local;
+    }
+
+    private static SQLException cannotSpan(String withoutXa, String other, SQLException cause) {
+        SQLException e = ErrorCatalog.sqlException("ERR_XA_CANNOT_SPAN", withoutXa, other);
+        if (cause != null) {
+            e.addSuppressed(cause);
+        }
+        return e;
     }
 
     /** As {@link #addBranch(String, XAResource)}, capturing {@code target}'s exact jdbcUrl/user/
@@ -227,6 +295,7 @@ public final class XaTransaction {
             branchBackendNames = new ArrayList<>();
             branchTargets = new ArrayList<>();
             incrementalGtrid = XidImpl.newGlobalTransactionId();
+            localBackend = null;
         } else {
             startBranches();
         }

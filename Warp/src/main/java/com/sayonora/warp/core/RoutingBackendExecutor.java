@@ -506,8 +506,17 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         }
         long total = 0;
         if (transactionConnections != null) {
-            for (Map.Entry<BackendTarget, Statement> e : work.entrySet()) {
-                total += executeOnTransactionConnection(e.getKey(), e.getValue()).updateCount();
+            int written = 0;
+            try {
+                for (Map.Entry<BackendTarget, Statement> e : work.entrySet()) {
+                    total += executeOnTransactionConnection(e.getKey(), e.getValue()).updateCount();
+                    written++;
+                }
+            } catch (SQLException | RuntimeException failure) {
+                if (written > 0) {
+                    transactionFailed = true; // part of the statement is in the transaction, which so must not commit
+                }
+                throw failure;
             }
             return ExecutionResult.ofUpdate(total);
         }
@@ -861,10 +870,7 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         }
         Connection connection = transactionConnections.get(target.name());
         if (connection == null) {
-            
-            XaBackendFactory.XaBranch branch = XaBackendFactory.open(target);
-            xaTransaction.addBranch(target, branch.resource());
-            connection = branch.connection();
+            connection = xaTransaction.enlist(target);
             transactionConnections.put(target.name(), connection);
         }
         try {
