@@ -413,9 +413,13 @@ public final class ExecuteRequestReader {
         r.skip(1);
         java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
         for (long chunk = r.readUb4(); chunk != 0; chunk = r.readUb4()) {
-            if (chunk < 0 || chunk > sqlLength - text.size() || chunk > r.remaining()) {
+            if (chunk < 0 || chunk > sqlLength - text.size()) {
                 throw new UnsupportedOperationException(
                         "chunked SQL text does not fit the declared length of " + sqlLength + " bytes");
+            }
+            if (chunk > r.remaining()) {
+                throw new UnsupportedOperationException(
+                        "the SQL text of " + sqlLength + " bytes runs past the end of the network packet that carries it");
             }
             text.writeBytes(r.readRawBytes((int) chunk));
         }

@@ -384,6 +384,18 @@ class ExecuteRequestReaderTest {
         assertThrows(UnsupportedOperationException.class, () -> ExecuteRequestReader.read(new TtcReader(corrupt)));
     }
 
+    /** What the reader sees of a statement too large for one network packet: only its beginning. */
+    @Test
+    void aChunkedTextCutOffByTheEndOfThePacketSaysSo() {
+        byte[] whole = buildExecuteRequestPayload(asciiStatement(9000), Framing.CHUNKED);
+        byte[] firstPacket = java.util.Arrays.copyOf(whole, 8182);
+
+        UnsupportedOperationException refused = assertThrows(UnsupportedOperationException.class,
+                () -> ExecuteRequestReader.read(new TtcReader(firstPacket)));
+
+        assertTrue(refused.getMessage().contains("network packet"), refused.getMessage());
+    }
+
     private static void assertRoundTrip(String sql, boolean pythonOracledb) {
         String label = (pythonOracledb ? "python-oracledb" : "ojdbc") + ", " + utf8(sql).length + " bytes";
         TtcReader r = new TtcReader(pythonOracledb ? buildPythonOracledbPayload(sql) : buildExecuteRequestPayload(sql, Framing.BARE));
