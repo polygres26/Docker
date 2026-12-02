@@ -7,9 +7,12 @@ import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
 import com.sayonora.warp.core.PgOracleSupport;
 import com.sayonora.warp.core.PipelineStage;
+import com.sayonora.warp.core.SavepointCommand;
+import com.sayonora.warp.core.SavepointStack;
 import com.sayonora.warp.core.ShimBuiltinCatalog;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
+import com.sayonora.warp.core.SqlTokens;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -148,6 +151,15 @@ public final class RequestLoop {
     // pinned. A plain read (or a statement carrying the client's own commit flag) runs in autocommit mode and
     // releases the connection afterwards; an uncommitted write leaves this true until COMMIT/ROLLBACK.
     private boolean transactionDirty;
+
+    // The savepoints of the open transaction. On the translated (Postgres) path Warp runs them itself and, while any is
+    // set, puts one of its own around each statement, so that a failed statement undoes only itself as on Oracle and the
+    // transaction survives. A real Oracle behind Bridge mode does both itself; there the list only records that there are
+    // savepoints a full rollback would destroy. Not tracked for XA transactions.
+    private final SavepointStack savepoints = new SavepointStack();
+    // Set while an error is on its way out that must not cost the client its transaction.
+    private boolean keepTransactionAfterError;
+    private static final String STATEMENT_GUARD = "warp_statement";
 
     // Built once per session and reused across every Execute, instead of a fresh
     // JdbcBackendExecutor + RoutingBackendExecutor + StatementPipeline object graph per call --
@@ -376,6 +388,7 @@ public final class RequestLoop {
                 }
             } else if (functionCode == TtcConstants.FUNC_ROLLBACK) {
                 transactionDirty = false;
+                savepoints.clear();
                 if (xaTransaction != null) {
                     xaTransaction.rollback();
                 } else {
@@ -948,7 +961,12 @@ public final class RequestLoop {
     }
 
     private void rollbackAfterStatementError() {
+        if (keepTransactionAfterError) {
+            keepTransactionAfterError = false;
+            return;
+        }
         transactionDirty = false;
+        savepoints.clear();
         try {
             pgConnection.rollback();
         } catch (SQLException rollbackFailure) {
@@ -973,6 +991,7 @@ public final class RequestLoop {
 
     private void commitAll() throws SQLException {
         transactionDirty = false;
+        savepoints.clear();
         if (xaTransaction != null) {
             xaTransaction.commit();
         } else {
@@ -1374,7 +1393,96 @@ public final class RequestLoop {
         // Intentionally no response -- see javadoc above.
     }
 
+    /**
+     * Runs one Execute. While the transaction has savepoints a statement that fails must undo only itself: the rollback of
+     * the whole transaction that otherwise follows an error here would take the savepoints, and the work before them, along.
+     */
     private void handleExecute(ExecuteRequest request, TtcWriter w, int callNumber) throws SQLException {
+        keepTransactionAfterError = false;
+        if (savepoints.isEmpty()) {
+            runExecute(request, w, callNumber);
+            return;
+        }
+        StatementSignature cached = request.sqlText != null ? null : statementSignatures.get((int) request.cursorId);
+        String sql = cached != null ? cached.sql() : request.sqlText;
+        String verb = sql == null ? "" : SqlTokens.firstWord(SourceDialect.ORACLE, sql);
+        boolean realOracle = oracleIsAuthoritative();
+        // transaction statements must not run inside the guard: releasing or rolling back to it would undo them
+        Connection guarded = realOracle || sql == null || verb.equals("savepoint") || verb.equals("commit")
+                || verb.equals("rollback") ? null : pgConnection.get();
+        if (guarded != null) {
+            SavepointStack.run(guarded, "SAVEPOINT " + STATEMENT_GUARD);
+        }
+        boolean succeeded = false;
+        try {
+            runExecute(request, w, callNumber);
+            succeeded = true;
+        } finally {
+            if (!savepoints.isEmpty()) { // still the same transaction: a commit or rollback would have taken the guard too
+                boolean undone = guarded != null && endStatementGuard(guarded, succeeded);
+                keepTransactionAfterError |= !succeeded && (realOracle || undone);
+            }
+        }
+    }
+
+    /** @return false if the guard could not be taken off, which leaves only the full rollback */
+    private boolean endStatementGuard(Connection connection, boolean succeeded) {
+        try {
+            if (!succeeded) {
+                SavepointStack.run(connection, "ROLLBACK TO SAVEPOINT " + STATEMENT_GUARD);
+                com.sayonora.warp.core.access.PhysicalSessionState.invalidate(connection);
+            }
+            SavepointStack.run(connection, "RELEASE SAVEPOINT " + STATEMENT_GUARD);
+            return true;
+        } catch (SQLException e) {
+            log.warn("could not release the statement's savepoint: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean oracleIsAuthoritative() {
+        return oracleConnection != null && (options.oracleBackendMode() == ServerOptions.OracleBackendMode.BRIDGE
+                || options.dualExecAuthority() == ServerOptions.DualExecAuthority.ORACLE);
+    }
+
+    /** SAVEPOINT / ROLLBACK TO SAVEPOINT on the translated path, under Warp's own backend-side names: Oracle's rules for
+     * names differ from Postgres's, and a savepoint that does not exist (ORA-01086) must not reach the backend at all. */
+    private ExecutionResult runSavepoint(SavepointCommand command, Connection pg) throws SQLException {
+        if (command.kind() == SavepointCommand.Kind.SAVEPOINT) {
+            String name = savepoints.nextBackendName();
+            SavepointStack.run(pg, SavepointStack.establishSql(SourceDialect.POSTGRES, name));
+            savepoints.add(new SavepointStack.Savepoint(command.key(), name, false), true);
+        } else {
+            SavepointStack.Savepoint savepoint = savepoints.find(command.key());
+            if (savepoint == null) {
+                keepTransactionAfterError = true;
+                throw new SQLException("ORA-01086: savepoint '" + command.name()
+                        + "' never established in this session or is invalid", "3B001", 1086);
+            }
+            SavepointStack.run(pg, SavepointStack.rollbackSql(SourceDialect.POSTGRES, savepoint.backendName()));
+            com.sayonora.warp.core.access.PhysicalSessionState.invalidate(pg);
+            savepoints.rolledBackTo(savepoint);
+        }
+        return ExecutionResult.ofUpdate(0);
+    }
+
+    /** Keeps {@link #savepoints} in step with a statement that succeeded. */
+    private void trackSavepoints(String sql, SavepointCommand command, boolean realOracle) {
+        if (command == null) {
+            String verb = SqlTokens.firstWord(SourceDialect.ORACLE, sql);
+            if (verb.equals("commit") || verb.equals("rollback")) {
+                savepoints.clear();
+            }
+        } else if (realOracle) { // on the translated path runSavepoint has done it already
+            if (command.kind() == SavepointCommand.Kind.SAVEPOINT) {
+                savepoints.add(new SavepointStack.Savepoint(command.key(), command.name(), false), true);
+            } else if (savepoints.find(command.key()) != null) {
+                savepoints.rolledBackTo(savepoints.find(command.key()));
+            }
+        }
+    }
+
+    private void runExecute(ExecuteRequest request, TtcWriter w, int callNumber) throws SQLException {
         if (request.sqlText != null) {
             lastSqlText = request.sqlText;
         }
@@ -1476,7 +1584,14 @@ public final class RequestLoop {
         boolean canMultiplex = pgConnection.multiplexing() && !dual && replicaConnections.isEmpty() && xaTransaction == null;
         boolean pureRead = canMultiplex && !transactionDirty
                 && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText);
-        boolean useNativeAutocommit = (wantsCommit || pureRead) && !dual && replicaConnections.isEmpty() && xaTransaction == null;
+        SavepointCommand savepoint = xaTransaction == null && request.sqlText != null
+                ? SavepointCommand.parse(SourceDialect.ORACLE, request.sqlText) : null;
+        // switching autocommit on would commit the transaction a savepoint belongs to, even if the statement then failed
+        boolean useNativeAutocommit = (wantsCommit || pureRead) && savepoint == null && savepoints.isEmpty()
+                && !dual && replicaConnections.isEmpty() && xaTransaction == null;
+        if (savepoint != null && savepoint.kind() == SavepointCommand.Kind.ROLLBACK_TO && authoritativeIsOracle) {
+            keepTransactionAfterError = true; // a real Oracle that refuses it leaves the transaction as it was
+        }
         // A real DML array-execute (the JDBC driver's PreparedStatement.addBatch()/executeBatch(), confirmed
         // live -- see ExecuteRequest#bindRows's own javadoc) carries one bind row per batched
         // statement. This codebase's execution pipeline has no native JDBC-batch path, so each row
@@ -1519,6 +1634,10 @@ public final class RequestLoop {
         // with no binds -- a statement that really needs binds then fails with the backend's own clear error.
         List<List<BindParam>> bindRowsToRun = request.bindRows.isEmpty() ? List.of(List.<BindParam>of()) : request.bindRows;
         for (List<BindParam> bindRow : bindRowsToRun) {
+            if (savepoint != null && !authoritativeIsOracle) {
+                result = runSavepoint(savepoint, primaryConn);
+                continue;
+            }
             List<Object> binds = orderedBindValues(bindRow, rewritten.placeholderToBindIndex());
             Statement statement = route.apply(Statement.of(pipelineDialect, rewritten.sql(), binds, accessContext));
             if (useNativeAutocommit) {
@@ -1532,6 +1651,10 @@ public final class RequestLoop {
                 result = reusablePipeline.execute(statement);
             }
             totalUpdateCount += result.updateCount();
+        }
+        keepTransactionAfterError = false;
+        if (xaTransaction == null) {
+            trackSavepoints(request.sqlText, savepoint, authoritativeIsOracle);
         }
         if (canMultiplex) {
             // What the statement left on the physical connection decides whether it can go back to the pool.
@@ -1554,6 +1677,9 @@ public final class RequestLoop {
         }
 
         if (result.isQuery()) {
+            if (wantsCommit && !useNativeAutocommit && !savepoints.isEmpty()) {
+                commitAll();
+            }
             openColumns = toColumnMetadata(result.columns(), usedNativeOciExecuteFallback, request.sqlText);
             openRows = result.rows();
             fetchPosition = 0;
@@ -1955,6 +2081,7 @@ public final class RequestLoop {
 
             if (wantsCommit(request)) {
                 oracle.commit();
+                savepoints.clear();
             }
 
             if (outArg != null) {

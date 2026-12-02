@@ -3,7 +3,10 @@ package com.sayonora.warp.pgwire;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
+import com.sayonora.warp.core.RoutingBackendExecutor;
+import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SourceDialect;
+import com.sayonora.warp.core.SqlTokens;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -22,6 +25,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
@@ -97,13 +101,11 @@ public final class PgWireSessionHandler implements Runnable {
 
     private static final Pattern DOLLAR_PARAM = Pattern.compile("\\$(\\d+)");
 
-    // Cheap prefilter for handleTransactionControl -- anchored, case-insensitive, matches only the
-    // five verbs that can possibly be transaction control. Lets every ordinary SELECT/INSERT/UPDATE/
-    // DELETE statement (the overwhelming majority of traffic) skip the strip/substring/split/
-    // toUpperCase chain entirely and fall straight through on this one regex match, the same
-    // fast-reject shape mywire/mssqlwire already use for their own per-statement SET-statement check.
-    private static final Pattern TXN_CONTROL_PREFIX = Pattern.compile(
-            "^\\s*(begin|start|commit|end|rollback)\\b", Pattern.CASE_INSENSITIVE);
+    // The first words that can make a statement transaction or savepoint control. Looking only at the first word lets
+    // every ordinary SELECT/INSERT/UPDATE/DELETE (the overwhelming majority of traffic) fall straight through
+    // handleTransactionControl.
+    private static final Set<String> TXN_CONTROL_WORDS = Set.of(
+            "begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "prepare");
 
     /** @param resultFormatCodes the client's own requested result format per column, from its
      *      Bind message -- empty means "text for every column" (the common case), one entry
@@ -111,13 +113,15 @@ public final class PgWireSessionHandler implements Runnable {
      *      real pgwire wire format's own broadcast rule. Resolved against
      *      {@link PgBinaryResultEncoder#supports} once in {@link #binaryColumnsFor} rather than
      *      per row, since every row in one portal's result set shares the same column types. */
-    private record Portal(String sqlText, ExecutionResult result, int[] nextRow, int[] resultFormatCodes) {
+    private record Portal(String sqlText, ExecutionResult result, int[] nextRow, int[] resultFormatCodes,
+            String controlTag) {
         Portal(String sqlText, ExecutionResult result, int[] resultFormatCodes) {
-            this(sqlText, result, new int[1], resultFormatCodes);
+            this(sqlText, result, new int[1], resultFormatCodes, null);
         }
 
-        Portal(String sqlText, ExecutionResult result) {
-            this(sqlText, result, new int[1], new int[0]);
+        /** A transaction or savepoint statement, already run at Bind; Execute only has its command tag left to send. */
+        static Portal control(String sqlText, String controlTag, int[] resultFormatCodes) {
+            return new Portal(sqlText, ExecutionResult.ofUpdate(0), new int[1], resultFormatCodes, controlTag);
         }
     }
 
@@ -258,43 +262,158 @@ public final class PgWireSessionHandler implements Runnable {
         }
     }
 
-    private boolean handleTransactionControl(String sql) throws SQLException {
-        Matcher prefix = TXN_CONTROL_PREFIX.matcher(sql);
-        if (!prefix.find()) {
-            return false;
+    /**
+     * Runs {@code sql} if it is transaction control or a savepoint statement, which act on the session's transaction
+     * (its own connection and any routed backends) instead of going through the pipeline.
+     *
+     * @return the command tag to answer with, or null for any other statement
+     */
+    private String handleTransactionControl(String sql) throws SQLException {
+        String verb = SqlTokens.firstWord(SourceDialect.POSTGRES, sql);
+        if (!TXN_CONTROL_WORDS.contains(verb)) {
+            return null;
         }
-        String verb = prefix.group(1).toUpperCase(java.util.Locale.ROOT);
+        SavepointCommand savepoint = SavepointCommand.parse(SourceDialect.POSTGRES, sql);
+        if (savepoint != null) {
+            return handleSavepoint(savepoint, sql);
+        }
+        List<SqlTokens.Token> words = SqlTokens.tokenize(SourceDialect.POSTGRES, sql);
+        if (words == null) {
+            return null;
+        }
+        // where COMMIT/ROLLBACK's own clauses start, after the optional WORK / TRANSACTION
+        int clause = isWord(words, 1, "work") || isWord(words, 1, "transaction") ? 2 : 1;
+        boolean chain = isWord(words, clause, "and") && isWord(words, clause + 1, "chain");
         switch (verb) {
-            case "BEGIN", "START" -> {
-                if (route.permitsDefault()) {
-                    lease.begin();
-                }
-                inTransaction = true;
-                routingExecutor.beginTransaction();
+            case "begin", "start" -> {
+                beginClientTransaction();
+                return verb.equals("begin") ? "BEGIN" : "START TRANSACTION";
             }
-            case "COMMIT", "END" -> {
-                try {
-                    lease.commit();
-                } finally {
-                    inTransaction = false;
-                    lease.releaseIfIdle();
+            case "commit", "end" -> {
+                if (isWord(words, 1, "prepared")) {
+                    return null; // finishes a prepared transaction: the backend's business
                 }
-                routingExecutor.endTransaction(true);
+                finishClientTransaction(true, chain);
+                return "COMMIT";
             }
-            case "ROLLBACK" -> {
-                try {
-                    lease.rollback();
-                } finally {
-                    inTransaction = false;
-                    lease.releaseIfIdle();
+            case "rollback", "abort" -> {
+                // "ROLLBACK ... TO" that is not a single savepoint statement (more SQL follows) is never a full rollback
+                if (isWord(words, 1, "prepared") || isWord(words, clause, "to")) {
+                    return null;
                 }
-                routingExecutor.endTransaction(false);
+                finishClientTransaction(false, chain);
+                return "ROLLBACK";
+            }
+            case "prepare" -> {
+                boolean prepareTransaction = isWord(words, 1, "transaction")
+                        && SqlTokens.withoutTrailingSemicolons(words).size() == 3
+                        && words.get(2).type() == SqlTokens.Type.STRING;
+                return prepareTransaction ? prepareTransaction(sql) : null;
             }
             default -> {
-                return false;
+                return null;
             }
         }
-        return true;
+    }
+
+    private static boolean isWord(List<SqlTokens.Token> tokens, int index, String word) {
+        return index < tokens.size() && tokens.get(index).is(word);
+    }
+
+    private void beginClientTransaction() throws SQLException {
+        if (inTransaction) {
+            return; // Postgres only warns; starting over would forget the open transaction's savepoints and branches
+        }
+        if (route.permitsDefault()) {
+            lease.begin();
+        }
+        inTransaction = true;
+        routingExecutor.beginTransaction();
+    }
+
+    private void finishClientTransaction(boolean commit, boolean chain) throws SQLException {
+        if (chain && !inTransaction) {
+            throw new SQLException((commit ? "COMMIT" : "ROLLBACK") + " AND CHAIN can only be used in transaction blocks",
+                    "25P01");
+        }
+        endClientTransaction(commit);
+        if (chain) {
+            beginClientTransaction();
+        }
+    }
+
+    private void endClientTransaction(boolean commit) throws SQLException {
+        boolean doCommit = commit && !routingExecutor.mustRollBack();
+        try {
+            if (doCommit) {
+                lease.commit();
+            } else {
+                lease.rollback();
+            }
+        } finally {
+            inTransaction = false;
+            lease.releaseIfIdle();
+        }
+        routingExecutor.endTransaction(doCommit);
+        if (doCommit != commit) {
+            throw RoutingBackendExecutor.rolledBackInsteadOfCommitted();
+        }
+    }
+
+    private String handleSavepoint(SavepointCommand command, String sql) throws SQLException {
+        if (!inTransaction) {
+            return null; // Postgres refuses these outside a transaction block: let it say so
+        }
+        Connection own = lease.inTransaction() ? lease.acquire() : null;
+        switch (command.kind()) {
+            case SAVEPOINT -> {
+                routingExecutor.savepoint(command.key(), false, own, sql);
+                return "SAVEPOINT";
+            }
+            case ROLLBACK_TO -> {
+                if (!routingExecutor.rollbackToSavepoint(command.key(), own, sql)) {
+                    throw noSuchSavepoint(command);
+                }
+                return "ROLLBACK";
+            }
+            default -> {
+                if (!routingExecutor.releaseSavepoint(command.key(), own, sql)) {
+                    throw noSuchSavepoint(command);
+                }
+                return "RELEASE";
+            }
+        }
+    }
+
+    private static SQLException noSuchSavepoint(SavepointCommand command) {
+        return new SQLException("savepoint \"" + command.name() + "\" does not exist", "3B001");
+    }
+
+    /**
+     * PREPARE TRANSACTION hands the open transaction to the backend, to be finished later by COMMIT PREPARED or ROLLBACK
+     * PREPARED. As on Postgres the session has no open transaction afterwards, whether preparing succeeded or not.
+     */
+    private String prepareTransaction(String sql) throws SQLException {
+        if (!inTransaction) {
+            return null;
+        }
+        if (routingExecutor.hasRoutedBranches() || !lease.inTransaction()) {
+            endClientTransaction(false);
+            throw new SQLException("PREPARE TRANSACTION is only supported for a transaction on the session's own backend; "
+                    + "the transaction was rolled back", "0A000");
+        }
+        if (routingExecutor.transactionFailed()) {
+            endClientTransaction(false);
+            return "ROLLBACK";
+        }
+        try (java.sql.Statement prepare = lease.acquire().createStatement()) {
+            prepare.execute(sql);
+        } catch (SQLException e) {
+            endClientTransaction(false);
+            throw e;
+        }
+        endClientTransaction(true); // nothing is left open on the backend: this returns lease and session to autocommit
+        return "PREPARE TRANSACTION";
     }
 
     /**
@@ -583,8 +702,9 @@ public final class PgWireSessionHandler implements Runnable {
         String sql = stmtInfo.sql();
         lastExtendedSql = sql;
 
-        if (handleTransactionControl(sql)) {
-            portals.put(portalName, new Portal(sql, ExecutionResult.ofUpdate(0), resultFormatCodes));
+        String controlTag = handleTransactionControl(sql);
+        if (controlTag != null) {
+            portals.put(portalName, Portal.control(sql, controlTag, resultFormatCodes));
             PgMessages.writeBindComplete(out);
             return;
         }
@@ -657,6 +777,10 @@ public final class PgWireSessionHandler implements Runnable {
         // RTT javadoc for why Bind itself never gets a sample.
         long rttStart = System.nanoTime();
         try {
+            if (portal.controlTag() != null) {
+                PgMessages.writeCommandComplete(out, portal.controlTag());
+                return;
+            }
             if (!portal.result().isQuery()) {
                 PgMessages.writeCommandComplete(out, commandTag(portal.sqlText(), (int) portal.result().updateCount()));
                 return;
@@ -696,8 +820,9 @@ public final class PgWireSessionHandler implements Runnable {
 
     private void executeSimpleQuery(DataOutputStream out, String sql) throws IOException {
         try {
-            if (handleTransactionControl(sql)) {
-                PgMessages.writeCommandComplete(out, sql.strip().split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT));
+            String controlTag = handleTransactionControl(sql);
+            if (controlTag != null) {
+                PgMessages.writeCommandComplete(out, controlTag);
                 PgMessages.writeReadyForQuery(out, readyForQueryStatus());
                 out.flush();
                 return;
@@ -741,13 +866,20 @@ public final class PgWireSessionHandler implements Runnable {
         return state == null || state.isBlank() ? "58000" : state;
     }
 
-    private static String commandTag(String sql, int updateCount) {
+    /** Whether {@code sql}, a {@code COMMIT} or {@code ROLLBACK}, is the one that finishes a prepared transaction. */
+    private static boolean finishesPrepared(String sql) {
+        List<SqlTokens.Token> words = SqlTokens.tokenize(SourceDialect.POSTGRES, sql);
+        return words != null && isWord(words, 1, "prepared");
+    }
+
+    static String commandTag(String sql, int updateCount) {
         String verb = com.sayonora.warp.core.SqlKeywords.verb(sql, SourceDialect.POSTGRES);
         return switch (verb) {
             case "INSERT" -> "INSERT 0 " + updateCount;
             case "UPDATE" -> "UPDATE " + updateCount;
             case "DELETE" -> "DELETE " + updateCount;
             case "MERGE" -> "MERGE " + updateCount;
+            case "COMMIT", "ROLLBACK" -> finishesPrepared(sql) ? verb + " PREPARED" : verb;
             default -> verb;
         };
     }
