@@ -10,6 +10,10 @@ import java.util.Map;
  * values alone, so an entry lasts as long as the client may name the id: until it closes the cursor. Nothing is ever
  * evicted, because a request for a cursor Warp does not know is taken for a layout the field reader cannot follow, and
  * its bytes -- bind values included -- are searched for SQL to run.
+ *
+ * <p>An open cursor also keeps the rows of its query that are still to be fetched, each cursor its own: a client reads
+ * several side by side. Those go as soon as the client can no longer ask for them: when it closes the cursor, cancels
+ * the fetch or runs the cursor again.
  */
 final class OpenCursors {
 
@@ -17,6 +21,7 @@ final class OpenCursors {
     static final int MAX_ID = 0xFFFF;
 
     private final Map<Integer, RequestLoop.StatementSignature> open = new HashMap<>();
+    private final Map<Integer, OpenResult> results = new HashMap<>();
     private final BitSet closed = new BitSet();
     private int lastId;
     private int unannouncedId;
@@ -47,13 +52,38 @@ final class OpenCursors {
     /** The client runs an open cursor again, perhaps with other text or bind types. */
     void replace(long id, RequestLoop.StatementSignature statement) {
         open.replace((int) id, statement);
+        release(id);
     }
 
     void close(long id) {
         if (get(id) != null) {
             open.remove((int) id);
+            release(id);
             closed.set((int) id);
         }
+    }
+
+    /** Keeps the result of the query an open cursor has just run, for the FETCH calls to come. */
+    void hold(int id, OpenResult result) {
+        if (get(id) != null) {
+            results.put(id, result);
+        }
+    }
+
+    /** @return what is left to fetch from a cursor, or {@code null} if it has no result to fetch from */
+    OpenResult result(long id) {
+        return get(id) != null ? results.get((int) id) : null;
+    }
+
+    /** Drops a cursor's result; the cursor stays open and can be run again. */
+    void release(long id) {
+        if (id > 0 && id <= MAX_ID) {
+            results.remove((int) id);
+        }
+    }
+
+    int heldRows() {
+        return results.values().stream().mapToInt(OpenResult::heldRows).sum();
     }
 
     /**

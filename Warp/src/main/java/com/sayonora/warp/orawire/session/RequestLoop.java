@@ -67,9 +67,9 @@ public final class RequestLoop {
     private com.sayonora.warp.orawire.backend.NativeOracleExecutor nativeExecutor;
     private boolean nativeCursorOpen;
 
-    private List<List<Object>> openRows;
-    private List<ColumnMetadata> openColumns;
-    private int fetchPosition;
+    // Native-OCI fallback sessions only: the last query's result. Their responses are captured templates that never name
+    // Warp's cursor, so their FETCH cannot say which one it means. Every other result is held by its own cursor.
+    private OpenResult unnamedResult;
     private int openCursorId = 0;
 
     // Set once this session's Execute parsing has needed ExecuteRequestReader's native-OCI
@@ -261,6 +261,11 @@ public final class RequestLoop {
     /** How many cursors this session is keeping a statement for. */
     public int openCursorCount() {
         return statementSignatures.size();
+    }
+
+    /** How many query result rows this session is keeping in memory. */
+    public int heldRowCount() {
+        return statementSignatures.heldRows() + (unnamedResult == null ? 0 : unnamedResult.heldRows());
     }
 
     public void run() throws IOException {
@@ -489,7 +494,7 @@ public final class RequestLoop {
                         .decode(nativeOciFirstQueryComplete ? FUNC_UNKNOWN_68_REPEAT_RESPONSE_B64
                                 : FUNC_UNKNOWN_68_RESPONSE_B64);
                 if (!nativeOciFirstQueryComplete) {
-                    response[FUNC_UNKNOWN_68_COLUMN_COUNT_OFFSET] = (byte) openColumns.size();
+                    response[FUNC_UNKNOWN_68_COLUMN_COUNT_OFFSET] = (byte) unnamedResult.columns().size();
                 }
                 w.writeRaw(response);
             } else {
@@ -847,6 +852,7 @@ public final class RequestLoop {
             { 0x09, 0x1c, 0x05, 0x08, 0x05, 0x00 };
 
     private void writeNativeOciExecuteTailWithRows(TtcWriter w, long maxRows) {
+        List<ColumnMetadata> openColumns = unnamedResult.columns();
         byte[] tail = java.util.Base64.getDecoder().decode(NATIVE_OCI_EXECUTE_TAIL_B64);
         System.arraycopy(NATIVE_OCI_EXECUTE_TAIL_CHAINED_PATCH, 0, tail,
                 NATIVE_OCI_EXECUTE_TAIL_CHAINED_PATCH_OFFSET, NATIVE_OCI_EXECUTE_TAIL_CHAINED_PATCH.length);
@@ -945,7 +951,7 @@ public final class RequestLoop {
         // embedded here (inside the Execute-tail template) rather than delivered via a genuine
         // FETCH, must NOT carry NATIVE_OCI_ROW_PREFIX, unlike every other native-OCI multi-column
         // row this codebase writes.
-        writeRows(w, maxRows, false);
+        writeRows(unnamedResult, w, maxRows, false);
         w.writeRaw(java.util.Arrays.copyOfRange(tail, NATIVE_OCI_EXECUTE_TAIL_ROW_INSERTION_POINT, tail.length));
     }
 
@@ -1100,11 +1106,16 @@ public final class RequestLoop {
             // recognizable boundary is found, so a genuinely standalone close-cursors call (the
             // common case this branch was originally written for) is unaffected.
             byte[] rest = r.readRemaining();
-            // Only close-cursors closes. The cancel call merely ends a fetch: ojdbc sends it and re-executes that cursor.
+            // Only close-cursors closes. The cancel call merely ends a fetch: ojdbc sends it when a result set is closed
+            // with rows unread, and may run that cursor again by its id.
             CloseCursors named = readCloseCursors(rest);
-            if (named != null && piggybackFunctionCode == TtcConstants.FUNC_CLOSE_CURSORS) {
+            if (named != null) {
                 for (long id : named.ids()) {
-                    statementSignatures.close(id);
+                    if (piggybackFunctionCode == TtcConstants.FUNC_CLOSE_CURSORS) {
+                        statementSignatures.close(id);
+                    } else {
+                        statementSignatures.release(id);
+                    }
                 }
             }
             int boundary = closeCursorsBoundary(rest);
@@ -1774,7 +1785,7 @@ public final class RequestLoop {
             } else if (!appliedAtOnce) { // (that one never touched the connection)
                 transactionDirty = true;  // an implicit transaction is open on the connection: pinned
             }
-            // Rows are fully materialised (openRows below), so nothing else needs the backend connection.
+            // Rows are fully materialised (OpenResult below), so nothing else needs the backend connection.
             if (!transactionDirty && !(wantsCommit && !useNativeAutocommit)) {
                 pgConnection.releaseIfIdle();
             }
@@ -1789,10 +1800,14 @@ public final class RequestLoop {
             if (wantsCommit && !useNativeAutocommit && !savepoints.isEmpty()) {
                 commitAll();
             }
-            openColumns = toColumnMetadata(result.columns(), usedNativeOciExecuteFallback, request.sqlText);
-            openRows = result.rows();
-            fetchPosition = 0;
-            ResponseWriter.writeDescribeInfo(w, openColumns, usedNativeOciExecuteFallback);
+            OpenResult rows = new OpenResult(
+                    toColumnMetadata(result.columns(), usedNativeOciExecuteFallback, request.sqlText), result.rows());
+            if (usedNativeOciExecuteFallback) {
+                unnamedResult = rows;
+            } else {
+                statementSignatures.hold(openCursorId, rows);
+            }
+            ResponseWriter.writeDescribeInfo(w, rows.columns(), usedNativeOciExecuteFallback);
 
             // Real row count included either way. When this batch also exhausts the cursor
             // (fewer rows existed than request.numIters asked for), the trailing status must
@@ -1857,8 +1872,8 @@ public final class RequestLoop {
                     writeNativeOciExecuteTail(w);
                 }
             } else {
-                long written = writeRows(w, request.numIters);
-                boolean cursorExhausted = fetchPosition >= openRows.size();
+                long written = writeRows(rows, w, request.numIters);
+                boolean cursorExhausted = rows.remaining() == 0;
                 if (cursorExhausted) {
                     ResponseWriter.writeSuccessEndWithWarning(
                             w, written, openCursorId, 1403, "ORA-01403: no data found\n", callNumber);
@@ -2565,8 +2580,16 @@ public final class RequestLoop {
             handleFetchNative(request, w);
             return;
         }
-        if (openRows == null) {
-            throw new IllegalStateException("fetch requested with no open cursor");
+        OpenResult result = usedNativeOciExecuteFallback ? unnamedResult : statementSignatures.result(request.cursorId);
+        if (result == null) {
+            if (usedNativeOciExecuteFallback) {
+                throw new IllegalStateException("fetch requested with no open cursor");
+            }
+            // Never another cursor's rows. As on Oracle, the refused fetch costs the client nothing else.
+            log.warn("FETCH for cursor_id={}, which has no result to fetch from", request.cursorId);
+            ResponseWriter.writeErrorEnd(w, 1002, "ORA-01002: fetch out of sequence\n", (int) request.cursorId,
+                    callNumber);
+            return;
         }
         // Real bug this fixes, found live: a real non-dblink native-OCI client's own FETCH for the
         // LAST remaining row of a multi-row result needs the combined row+end-of-data response
@@ -2594,15 +2617,14 @@ public final class RequestLoop {
         // combined row+ORA-01403 shape, byte-for-byte -- scoping this to non-dblink only was itself
         // the bug, not a deliberate exclusion. Verified live end-to-end: a real dblink SELECT over
         // a genuine DATABASE LINK now returns correct data with zero wire-level patching.
-        if (usedNativeOciExecuteFallback
-                && openRows.size() - fetchPosition == 1 && request.fetchArraySize > 1) {
-            List<Object> lastRow = openRows.get(fetchPosition++);
-            ResponseWriter.writeFetchLastRowResponseNativeOci(w, openColumns, lastRow.toArray());
+        if (usedNativeOciExecuteFallback && result.remaining() == 1 && request.fetchArraySize > 1) {
+            List<Object> lastRow = result.next();
+            ResponseWriter.writeFetchLastRowResponseNativeOci(w, result.columns(), lastRow.toArray());
             nativeOciExecuteCount = 0;
             nativeOciFirstQueryComplete = true;
             return;
         }
-        long rowsWritten = writeRows(w, request.fetchArraySize);
+        long rowsWritten = writeRows(result, w, request.fetchArraySize);
         // A real distributed-database-link connection's native OCI client's Execute response uses
         // this codebase's own static, real-capture-derived template (see writeNativeOciExecuteTail)
         // rather than the normal writeSuccessEnd this class uses for every other client -- meaning
@@ -2615,7 +2637,8 @@ public final class RequestLoop {
         // cursor it's tracking. Echoing its own value back, the same thing real Oracle's server
         // always does, is correct regardless of whether this specific explanation is the full
         // story.
-        int cursorIdForResponse = usedNativeOciExecuteFallback ? (int) request.cursorId : openCursorId;
+        // The same goes for every client: ojdbc takes the id in this response as the result's cursor from then on.
+        int cursorIdForResponse = (int) request.cursorId;
         // NOTE: an earlier version of this method special-cased the native-OCI fallback to send a
         // success-end instead of ORA-01403 whenever a partial (but nonzero) row batch came back,
         // on the theory that mixing a real row with an immediate "no data found" in the same
@@ -2693,33 +2716,32 @@ public final class RequestLoop {
     private static final byte[] NATIVE_OCI_EMPTY_FETCH_RESPONSE = java.util.Base64.getDecoder().decode(
         "BAMAAAAjAAEBAAAAewUAAAAABwAAAAMAIAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4AAAAAAAA2AQAAAAAAAAAAAAAAAAAAsBRFKrL1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAewUAAAEAAAAAAAAAAwAAAAAAAAAZT1JBLTAxNDAzOiBubyBkYXRhIGZvdW5kCh0=");
 
-    private long writeRows(TtcWriter w, long maxRows) {
-        return writeRows(w, maxRows, true);
+    private long writeRows(OpenResult result, TtcWriter w, long maxRows) {
+        return writeRows(result, w, maxRows, true);
     }
 
     // See ResponseWriter.writeRowNativeOci's own javadoc for what allowMultiColumnRowPrefix
     // actually controls and why the Execute-tail-embedded row (writeNativeOciExecuteTailWithRows)
     // needs it false while every genuine FETCH row (every other caller of the no-arg overload
     // above) needs it true (the default).
-    private long writeRows(TtcWriter w, long maxRows, boolean allowMultiColumnRowPrefix) {
+    private long writeRows(OpenResult result, TtcWriter w, long maxRows, boolean allowMultiColumnRowPrefix) {
         long count = 0;
-        while (count < maxRows && fetchPosition < openRows.size()) {
-            List<Object> row = openRows.get(fetchPosition++);
+        while (count < maxRows && result.remaining() > 0) {
+            List<Object> row = result.next();
             if (usedNativeOciExecuteFallback) {
-                ResponseWriter.writeRowNativeOci(w, openColumns, row.toArray(), nativeOciDblinkClient,
+                ResponseWriter.writeRowNativeOci(w, result.columns(), row.toArray(), nativeOciDblinkClient,
                         allowMultiColumnRowPrefix);
             } else {
-                ResponseWriter.writeRow(w, openColumns, row.toArray());
+                ResponseWriter.writeRow(w, result.columns(), row.toArray());
             }
             count++;
         }
         return count;
     }
 
+    /** Forgets what belonged to the last Execute alone. The results held by open cursors stay with them. */
     private void closeOpenCursor() {
-        openRows = null;
-        openColumns = null;
-        fetchPosition = 0;
+        unnamedResult = null;
         openCursorId = 0;
         if (nativeCursorOpen && nativeExecutor != null) {
             nativeExecutor.closeCursor();

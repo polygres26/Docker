@@ -48,6 +48,16 @@ class ClosedCursorRequestTest {
         assertTrue(responses.contains("no prior EXECUTE"), responses);
     }
 
+    /** Whatever else is open, a FETCH gets the rows of the cursor it names or none. */
+    @Test
+    void aFetchForACursorWithoutAResultIsRefused() throws Exception {
+        RecordingOracle oracle = new RecordingOracle();
+        String responses = run(oracle, execute(0, SQL, "first"), fetch(1), fetch(7),
+                execute(1, null, "second"));
+        assertEquals(2, responses.split("ORA-01002", -1).length - 1, responses);
+        assertEquals(List.of(PREPARED, PREPARED), oracle.executed()); // and the session goes on
+    }
+
     /** Sends the requests to a Bridge session and returns everything it answered. */
     private static String run(RecordingOracle oracle, byte[]... requests) throws Exception {
         ByteArrayOutputStream wire = new ByteArrayOutputStream();
@@ -69,6 +79,17 @@ class ClosedCursorRequestTest {
             // the session reads until the client hangs up
         }
         return answered.toString(StandardCharsets.ISO_8859_1);
+    }
+
+    private static byte[] fetch(int cursorId) {
+        TtcWriter w = new TtcWriter();
+        w.writeUint8(TtcConstants.MSG_TYPE_FUNCTION);
+        w.writeUint8(TtcConstants.FUNC_FETCH);
+        w.writeUint8(3); // sequence number
+        w.writeUb8(0);
+        w.writeUb4(cursorId);
+        w.writeUb4(10); // rows wanted
+        return w.toByteArray();
     }
 
     private static byte[] closeCursor(int id) {

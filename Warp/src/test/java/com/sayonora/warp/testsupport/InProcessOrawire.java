@@ -45,6 +45,11 @@ public final class InProcessOrawire implements AutoCloseable {
         return latestSession.get().openCursorCount();
     }
 
+    /** How many query result rows the most recently logged-in session is keeping in memory. */
+    public int heldRows() {
+        return latestSession.get().heldRowCount();
+    }
+
     /**
      * @param postgres supplies each session's Postgres connection
      * @param oracle supplies each session's Oracle connection; {@code null} for plain Emulate mode
