@@ -280,8 +280,17 @@ public final class Main {
                 || (cacheTables != null && !cacheTables.isBlank());
         WarpCluster cacheCluster = cluster.enabled() ? cluster
                 : (needsLocalIgniteForKvCache ? startLocalCacheCluster() : cluster);
+        // Parsed whether or not the cache is on: a setting that cannot be read should be reported now,
+        // not the day somebody turns caching on.
+        com.sayonora.warp.cluster.ProcedureTables procedureTables = com.sayonora.warp.cluster.ProcedureTables
+                .parse(System.getenv("WARP_CACHE_PROCEDURE_TABLES"));
         CacheStage cacheStage = CacheStage.fromConfigOrNull(cacheCluster, cacheTables, cacheTtlMs);
         if (cacheStage != null) {
+            cacheStage.setProcedureTables(procedureTables);
+            // Both default to off: see CacheStage's own comments on why each is the safe setting.
+            cacheStage.setShareAcrossUsers("true".equalsIgnoreCase(System.getenv("WARP_CACHE_SHARE_ACROSS_USERS")));
+            cacheStage.setShareAcrossProtocols("true".equalsIgnoreCase(System.getenv("WARP_CACHE_SHARE_ACROSS_PROTOCOLS")));
+            cacheStage.setReadsInTransactions("true".equalsIgnoreCase(System.getenv("WARP_CACHE_READS_IN_TRANSACTIONS")));
             log.info("result cache enabled: tables=[{}] ttlMs={}", cacheTables,
                     cacheTtlMs == null ? "30000" : cacheTtlMs);
         } else {
@@ -445,6 +454,9 @@ public final class Main {
         firewallRuleStore.listen(firewallStage::reloadRules);
         log.info("firewall: {} rule(s) loaded from warp_firewall_rules", initialFirewallRules.size());
         stages.add(firewallStage);
+        // warp_invalidate(...) and warp:invalidate comments, read from the statement as the client sent
+        // it -- before anything can rewrite it.
+        stages.add(new com.sayonora.warp.cluster.CacheDirectiveStage(cacheStage));
 
         // Row-filter/column-masking SQL rewrite -- real, tested engine (AccessPolicy/
         // AccessControlStage), previously wired up only in integration tests with no config/admin/UI

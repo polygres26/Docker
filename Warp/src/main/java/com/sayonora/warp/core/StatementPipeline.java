@@ -38,6 +38,8 @@ public final class StatementPipeline {
 
     private final PipelineChain chain;
     private final Tracer tracer;
+    private final SessionCacheContext sessionCache;
+    private final List<PipelineStage> externalCallStages;
 
     public StatementPipeline(List<PipelineStage> stages, BackendExecutor terminal) {
         this(stages, terminal, liveTracer());
@@ -49,12 +51,27 @@ public final class StatementPipeline {
      * a real OTLP network collector. */
     StatementPipeline(List<PipelineStage> stages, BackendExecutor terminal, Tracer tracer) {
         this.tracer = tracer;
+        // One per pipeline, which every wire front end builds once per client session.
+        this.sessionCache = new SessionCacheContext();
+        if (terminal instanceof RoutingBackendExecutor routing) {
+            routing.attachSessionCache(sessionCache);
+        }
+        this.externalCallStages = stages.stream().filter(s -> s instanceof ExternalCallAware).toList();
         this.chain = tracer != null
                 ? buildTracedChain(List.copyOf(stages), 0, terminal, tracer)
                 : buildChain(List.copyOf(stages), 0, terminal);
     }
 
+    /** The transaction/backend context of the session this pipeline serves; front ends that manage a
+     * transaction themselves (orawire) report its boundaries here. */
+    public SessionCacheContext sessionCache() {
+        return sessionCache;
+    }
+
     public ExecutionResult execute(Statement statement) throws SQLException {
+        if (statement.sessionCache() == null) {
+            statement = statement.withSessionCache(sessionCache);
+        }
         if (tracer == null) {
             return chain.proceed(statement);
         }
@@ -75,6 +92,27 @@ public final class StatementPipeline {
         } finally {
             root.end();
         }
+    }
+
+    /** A statement a front end runs itself; see {@link #executeExternally}. */
+    @FunctionalInterface
+    public interface ExternalCall {
+        void run() throws SQLException;
+    }
+
+    /**
+     * Runs {@code call} -- a statement that cannot go through the pipeline's own backend -- past the
+     * stages that still have to know about it ({@link ExternalCallAware}: the result cache, which must
+     * invalidate what a procedure may have written). Routing, translation and the other stages do not apply.
+     */
+    public void executeExternally(Statement statement, ExternalCall call) throws SQLException {
+        if (statement.sessionCache() == null) {
+            statement = statement.withSessionCache(sessionCache);
+        }
+        buildChain(externalCallStages, 0, s -> {
+            call.run();
+            return ExecutionResult.ofUpdate(0);
+        }).proceed(statement);
     }
 
     private static Tracer liveTracer() {

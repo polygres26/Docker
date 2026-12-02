@@ -74,20 +74,18 @@ public final class CacheTriggerInstaller {
     }
 
     private final List<String> cacheTables;
-    private final Set<String> rowTables;
+    private final List<String> rowTables;
 
     /**
      * @param cacheTables the configured result-cache tables ({@code WARP_CACHE_TABLES}, each
      *     {@code orders} or {@code public.orders}), plus dynamowire/mongowire physical tables
      *     when those row caches are on
-     * @param rowTables the subset (same spellings) that should get rows-mode triggers
+     * @param rowTables the subset that should get rows-mode triggers; a name here selects a cache table
+     *     when both resolve to the same table on the backend, qualified or not
      */
     public CacheTriggerInstaller(Collection<String> cacheTables, Collection<String> rowTables) {
         this.cacheTables = new ArrayList<>(new java.util.LinkedHashSet<>(cacheTables));
-        this.rowTables = new java.util.HashSet<>();
-        for (String t : rowTables) {
-            this.rowTables.add(stripQuotes(t).toLowerCase(Locale.ROOT));
-        }
+        this.rowTables = new ArrayList<>(rowTables);
     }
 
     /** Splits a comma-separated table list the same way {@link CacheStage#fromConfig} does. */
@@ -180,6 +178,15 @@ public final class CacheTriggerInstaller {
      * backend).
      */
     public List<ResolvedTable> resolve(Connection conn) throws SQLException {
+        // Compared as the tables they name, not as spellings: "orders" and "public.orders" are one table.
+        Set<List<String>> rowRelations = new java.util.HashSet<>();
+        for (String raw : rowTables) {
+            String[] parts = splitQualified(raw);
+            String[] found = lookupTable(conn, parts[0], parts[1]);
+            if (found != null) {
+                rowRelations.add(List.of(found));
+            }
+        }
         List<ResolvedTable> out = new ArrayList<>();
         for (String raw : cacheTables) {
             String[] parts = splitQualified(raw);
@@ -190,9 +197,7 @@ public final class CacheTriggerInstaller {
                 log.info("cache triggers: \"{}\" does not exist on this backend -- skipping it here", raw);
                 continue;
             }
-            boolean rows = rowTables.contains(stripQuotes(raw).toLowerCase(Locale.ROOT))
-                    || rowTables.contains((found[0] + "." + found[1]).toLowerCase(Locale.ROOT))
-                    || (schema == null && rowTables.contains(found[1].toLowerCase(Locale.ROOT)));
+            boolean rows = rowRelations.contains(List.of(found));
             String pk = null;
             String sk = null;
             if (rows) {
@@ -239,10 +244,6 @@ public final class CacheTriggerInstaller {
             return t.substring(1, t.length() - 1).replace("\"\"", "\"");
         }
         return t.toLowerCase(Locale.ROOT);
-    }
-
-    private static String stripQuotes(String s) {
-        return s.replace("\"", "").trim();
     }
 
     private static String[] lookupTable(Connection conn, String schema, String table) throws SQLException {

@@ -1,8 +1,10 @@
 package com.sayonora.warp.mssqlwire.session;
 
 import com.sayonora.warp.auth.CredentialStore;
+import com.sayonora.warp.cluster.CacheCommands;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.BackendRegistry;
+import com.sayonora.warp.core.CacheDirective;
 import com.sayonora.warp.core.DialectErrorMessages;
 import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
@@ -451,7 +453,9 @@ public final class MssqlWireSessionHandler implements Runnable {
         if (!(pendingBegin || implicitTransactions) || lease.inTransaction()) {
             return;
         }
-        if (lease.pinReason() == null && !lease.hasSettings()
+        // warp_invalidate reads like a plain SELECT but belongs to the transaction: it takes effect at COMMIT.
+        if (!CacheCommands.isInvalidateCall(sql, SourceDialect.SQL_SERVER)
+                && lease.pinReason() == null && !lease.hasSettings()
                 && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.SQL_SERVER, sql)) {
             return; // nothing to keep on the connection yet
         }
@@ -652,7 +656,8 @@ public final class MssqlWireSessionHandler implements Runnable {
         }
         String procName = m.group(1);
         String args = m.group(2);
-        return "SELECT * FROM " + procName + "(" + args + ")";
+        // A "--" comment at the end of the call must not swallow the closing parenthesis.
+        return "SELECT * FROM " + procName + "(" + args + (args.contains("--") ? "\n)" : ")");
     }
 
     /** {@code viaRpc} controls only the final DONE token's flavor (DONEPROC vs DONE) -- see
@@ -792,6 +797,13 @@ public final class MssqlWireSessionHandler implements Runnable {
 
     private void executeQuery(OutputStream out, TdsPacket packets, String sql, List<Object> bindParams,
             boolean viaRpc, Integer prepareHandleToReturn) throws IOException {
+        executeQuery(out, packets, sql, bindParams, viaRpc, prepareHandleToReturn, null);
+    }
+
+    /** @param calledProcedure the procedure {@code sql} invokes when it was built from a named RPC call
+     *      and so no longer says it is one; otherwise {@code null} */
+    private void executeQuery(OutputStream out, TdsPacket packets, String sql, List<Object> bindParams,
+            boolean viaRpc, Integer prepareHandleToReturn, String calledProcedure) throws IOException {
         sql = rewriteBcpSysColumnsProbe(unwrapBareSpExecuteSql(sql));
         Matcher insertBulk = INSERT_BULK.matcher(sql);
         if (insertBulk.matches()) {
@@ -815,8 +827,12 @@ public final class MssqlWireSessionHandler implements Runnable {
             sql = "SELECT * FROM (" + fmtOnly.group(1) + ") AS warp_fmtonly_probe WHERE 1 = 0";
         }
         if (!options.mssqlwireNativeBackend()) {
-            String execRewrite = rewriteExecCallToFunctionCall(sql);
+            // EXEC warp_invalidate is answered by Warp itself, as written.
+            String execRewrite = CacheCommands.isInvalidateCall(sql, SourceDialect.SQL_SERVER)
+                    ? null : rewriteExecCallToFunctionCall(sql);
             if (execRewrite != null) {
+                Matcher exec = EXEC_CALL.matcher(sql);
+                calledProcedure = exec.matches() ? exec.group(1) : calledProcedure;
                 sql = execRewrite;
             }
             try {
@@ -862,6 +878,10 @@ public final class MssqlWireSessionHandler implements Runnable {
         }
 
         Statement statement = route.apply(Statement.of(SourceDialect.SQL_SERVER, sql, bindParams, accessContext));
+        if (calledProcedure != null) {
+            // Rewritten to a SELECT above: tell the result cache it is still a procedure call.
+            statement = statement.withCacheDirective(CacheDirective.forProcedureCall(calledProcedure));
+        }
         try {
             ExecutionResult result;
             try {
@@ -1104,7 +1124,7 @@ public final class MssqlWireSessionHandler implements Runnable {
         }
         sql.append(')');
         String jdbcSql = sql.toString();
-        executeQuery(out, packets, jdbcSql, orderedBinds, true);
+        executeQuery(out, packets, jdbcSql, orderedBinds, true, null, procName);
         return jdbcSql;
     }
 
