@@ -21,6 +21,11 @@ import java.util.function.BooleanSupplier;
  *
  * <p>Runs the same JVM/classpath the test itself runs under (via {@code java.class.path}), so no
  * separate build step or shaded jar is required before {@code mvn test}.
+ *
+ * <p>Unless told otherwise the subprocess starts through {@link
+ * com.sayonora.warp.license.EnterpriseTestLauncher}, so database emulations work and no Developer limit applies. A
+ * {@code WARP_LICENSE_KEY} (set with {@link Builder#env} or inherited) starts {@code Main} itself with that key, and
+ * {@link Builder#developerTier()} starts it with none, as a user without a license runs it.
  */
 public final class WarpProcess implements AutoCloseable {
 
@@ -91,6 +96,13 @@ public final class WarpProcess implements AutoCloseable {
     public static final class Builder {
         private final Map<String, String> env = new LinkedHashMap<>();
         private final Map<String, Integer> ports = new LinkedHashMap<>();
+        private boolean developerTier;
+
+        /** Runs {@code Main} with no license key at all, whatever the caller's shell exports. */
+        public Builder developerTier() {
+            developerTier = true;
+            return this;
+        }
 
         public Builder pgBackend(String host, int port, String database, String user, String password) {
             env.put("WARP_HOST", host);
@@ -130,9 +142,15 @@ public final class WarpProcess implements AutoCloseable {
             String javaBin = System.getProperty("java.home") + "/bin/java";
             java.util.List<String> command = new java.util.ArrayList<>(java.util.List.of(javaBin));
             command.addAll(ADD_OPENS);
-            command.addAll(java.util.List.of("-cp", System.getProperty("java.class.path"), "com.sayonora.warp.server.Main"));
+            String licenseKey = env.getOrDefault("WARP_LICENSE_KEY", System.getenv("WARP_LICENSE_KEY"));
+            boolean testLicense = !developerTier && (licenseKey == null || licenseKey.isBlank());
+            command.addAll(java.util.List.of("-cp", System.getProperty("java.class.path"), testLicense
+                    ? "com.sayonora.warp.license.EnterpriseTestLauncher" : "com.sayonora.warp.server.Main"));
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.environment().putAll(env);
+            if (developerTier) {
+                pb.environment().remove("WARP_LICENSE_KEY");
+            }
             pb.redirectErrorStream(true);
             Process process = pb.start();
 

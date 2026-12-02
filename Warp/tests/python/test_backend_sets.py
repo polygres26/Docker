@@ -79,7 +79,8 @@ def infra():
 def warp(infra):
     # no WARP_BACKENDS: the implicit `default` backend (the config Postgres) is migrated into the
     # "default" set without any rewrite
-    proc = WarpProcess(infra[0], "WARP_SQSWIRE_PORT", frontend_name="sqswire",
+    # Developer tier: test_neo4j_only_once_per_set_and_license_cap asserts its backend cap
+    proc = WarpProcess(infra[0], "WARP_SQSWIRE_PORT", frontend_name="sqswire", developer_tier=True,
                        extra_env={**FRONTEND_SETS, **isolated_ports("WARP_SQSWIRE_PORT")})
     yield proc
     proc.close()

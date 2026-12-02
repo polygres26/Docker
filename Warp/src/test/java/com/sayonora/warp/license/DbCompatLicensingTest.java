@@ -1,6 +1,7 @@
 package com.sayonora.warp.license;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -26,11 +27,10 @@ class DbCompatLicensingTest {
     }
 
     @Test
-    void withNoDbCompatOverrideADeveloperTierLicenseDisallowsDbEmulation() {
-        // No override on DbCompatLicensing itself: it has to read License.current(). The license is
-        // pinned to what a keyless public build resolves to, because a keyless plain build is not
-        // free-tier (see LicenseTestSupport).
-        LicenseTestSupport.forceDeveloperTier();
+    void withNoOverrideAndNoKeyDbEmulationIsDisallowed() {
+        assumeTrue(System.getenv("WARP_LICENSE_KEY") == null, "this shell exports a license key");
+        // No override anywhere: the license is read from the environment, as a shipped Warp reads it.
+        LicenseTestSupport.reset();
         assertEquals(false, DbCompatLicensing.dbEmulationAllowed());
     }
 }

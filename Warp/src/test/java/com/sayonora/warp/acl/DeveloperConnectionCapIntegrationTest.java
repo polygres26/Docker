@@ -18,9 +18,8 @@ import org.junit.jupiter.api.Test;
 /**
  * Proves the Developer-edition connection cap ({@code License.DEVELOPER_MAX_CONNECTIONS}, 25) is
  * genuinely enforced at the TCP-accept layer, not just documented -- a real subprocess with no
- * {@code WARP_LICENSE_KEY} and {@code WARP_ENFORCE_DEVELOPER_TIER=true}, as the public Docker image
- * runs for a customer who hasn't bought Enterprise, real pgwire JDBC connections held open
- * simultaneously, no mocks.
+ * {@code WARP_LICENSE_KEY}, as Warp runs for anyone who hasn't bought Enterprise, real pgwire JDBC
+ * connections held open simultaneously, no mocks.
  *
  * <p>Also proves {@code ConnectionGate.release()} actually gets called on session end (wired via
  * {@code Main.submitSession}'s try/finally, not inside any individual session handler) -- closing
@@ -35,11 +34,7 @@ class DeveloperConnectionCapIntegrationTest {
                         .pgBackend(postgres.host(), postgres.port(), postgres.database(),
                                 postgres.username(), postgres.password())
                         .frontend("pgwire", "WARP_PGWIRE_PORT")
-                        // Developer tier, as docker/warp/Dockerfile sets it up. Without the switch a
-                        // keyless build is Enterprise-equivalent (License.fromEnv). The blank key
-                        // keeps one exported in the caller's shell out of the subprocess.
-                        .env("WARP_ENFORCE_DEVELOPER_TIER", "true")
-                        .env("WARP_LICENSE_KEY", "")
+                        .developerTier()
                         .env("WARP_DYNAMOWIRE_CACHE_ENABLED", "false")
                         .env("WARP_MONGOWIRE_CACHE_ENABLED", "false")
                         .env("WARP_OTEL_ENDPOINT", "disabled")
