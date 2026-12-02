@@ -10,6 +10,7 @@ class DbCompatLicensingTest {
     @AfterEach
     void resetOverride() {
         DbCompatLicensingTestSupport.reset();
+        LicenseTestSupport.reset();
     }
 
     @Test
@@ -25,10 +26,11 @@ class DbCompatLicensingTest {
     }
 
     @Test
-    void withNoOverrideThisTestEnvironmentIsRealFreeTier() {
-        // No WARP_LICENSE_KEY is set anywhere in this test run -- proves the default,
-        // real (non-overridden) resolution path is genuinely free-tier, not just the override
-        // path, the same assumption every other license-gated test in this project relies on.
+    void withNoDbCompatOverrideADeveloperTierLicenseDisallowsDbEmulation() {
+        // No override on DbCompatLicensing itself: it has to read License.current(). The license is
+        // pinned to what a keyless public build resolves to, because a keyless plain build is not
+        // free-tier (see LicenseTestSupport).
+        LicenseTestSupport.forceDeveloperTier();
         assertEquals(false, DbCompatLicensing.dbEmulationAllowed());
     }
 }

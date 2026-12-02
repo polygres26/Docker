@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sayonora.warp.config.WarpConfig;
 import com.sayonora.warp.core.BackendSetModel.ModelException;
+import com.sayonora.warp.license.LicenseTestSupport;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -109,13 +110,18 @@ class BackendSetModelTest {
 
     @Test
     void developerLicenseCapIsRespected() {
-        BackendSetModel m = BackendSetModel.from(config(null, null), IMPLICIT);
-        m.addBackend("default", "b2", PG + "2", "u", "p", null, null, List.of());
-        m.addBackend("default", "b3", PG + "3", "u", "p", null, null, List.of());
-        ModelException e = assertThrows(ModelException.class,
-                () -> m.addBackend("default", "b4", PG + "4", "u", "p", null, null, List.of()));
-        assertEquals(400, e.status());
-        assertTrue(e.getMessage().contains("capped"));
+        LicenseTestSupport.forceDeveloperTier();
+        try {
+            BackendSetModel m = BackendSetModel.from(config(null, null), IMPLICIT);
+            m.addBackend("default", "b2", PG + "2", "u", "p", null, null, List.of());
+            m.addBackend("default", "b3", PG + "3", "u", "p", null, null, List.of());
+            ModelException e = assertThrows(ModelException.class,
+                    () -> m.addBackend("default", "b4", PG + "4", "u", "p", null, null, List.of()));
+            assertEquals(400, e.status());
+            assertTrue(e.getMessage().contains("capped"));
+        } finally {
+            LicenseTestSupport.reset();
+        }
     }
 
     @Test

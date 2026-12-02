@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 
 /**
  * Renders a real Postgres backend error's message TEXT in the calling client's own dialect
- * vocabulary -- e.g. an orawire client sees {@code ORA-00942: table or view does not exist}
+ * vocabulary -- e.g. an orawire client sees {@code ORA-00942: table or view "foo" does not exist}
  * instead of Postgres's {@code relation "foo" does not exist}. This is the message-text
  * counterpart to {@link SqlStateErrorMapper}, which already assigns the correct dialect-native
  * error NUMBER for the same SQLSTATE; together they mean a real Oracle/MySQL/SQL Server client
