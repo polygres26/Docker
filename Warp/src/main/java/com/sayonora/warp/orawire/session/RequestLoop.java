@@ -14,6 +14,7 @@ import com.sayonora.warp.core.ShimBuiltinCatalog;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
 import com.sayonora.warp.core.SqlTokens;
+import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -1534,6 +1535,13 @@ public final class RequestLoop {
                     request.bindRows);
         }
 
+        if (!oracleIsAuthoritative() && request.sqlText != null
+                && TransactionStatements.isTransactionBatch(SourceDialect.ORACLE, request.sqlText)) {
+            // Oracle takes one statement per call; Postgres would run all of them behind the session's back
+            keepTransactionAfterError = true;
+            throw new SQLException("ORA-00933: SQL command not properly ended", "42601", 933);
+        }
+
         // warp_invalidate, in whatever form (a PL/SQL block included), is answered by the pipeline.
         boolean cacheCommand = CacheCommands.isInvalidateCall(request.sqlText, SourceDialect.ORACLE);
 
@@ -1972,29 +1980,6 @@ public final class RequestLoop {
      *       concatenate the same way without another live capture to prove it.
      * </ul>
      */
-    // Matches the exact same "BEGIN proc(:1, :2, ...); END;" shape
-    // OracleProcedureCatalog.PROC_CALL_PATTERN recognizes, but ALSO allows a dotted
-    // schema.function name (that pattern's own character class has no "." in it, deliberately --
-    // see its own javadoc on package-qualified calls being a disclosed, separate gap). Only used
-    // for the narrow Shim-builtin-call rewrite below; OracleProcedureCatalog's own bare-name-only
-    // scope for real Oracle-catalog-backed resolution (Bridge/dual-exec) is untouched.
-    // The trailing "(" is optional: confirmed live -- a real JDBC CallableStatement for a
-    // zero-argument call (e.g. dbms_output.new_line, dbms_output.disable) produces
-    // "BEGIN schema.func; END;" with NO parentheses at all, not "schema.func();" -- a first version
-    // of this pattern required "(" unconditionally and silently failed to match this real shape.
-    private static final java.util.regex.Pattern SHIM_PROC_CALL_PATTERN = java.util.regex.Pattern.compile(
-            "^\\s*BEGIN\\s+([A-Za-z0-9_$]+\\.[A-Za-z0-9_$]+)\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
-
-    // Matches the JDBC "{? = call schema.func(...)}" function-return shape's own wire text,
-    // "BEGIN :1 := schema.func(:2, ...); END;" -- confirmed live (this session) as the real shape
-    // a JDBC CallableStatement produces for a function call, distinct from a plain procedure call
-    // (which has no ":1 :=" assignment prefix at all).
-    // Same "(" is optional" real bug as SHIM_PROC_CALL_PATTERN's own javadoc above -- confirmed
-    // live via the identical failure for dbms_random.value (a real zero-arg FUNCTION call):
-    // "BEGIN :1 := dbms_random.value; END;", no parentheses.
-    private static final java.util.regex.Pattern SHIM_FUNC_CALL_PATTERN = java.util.regex.Pattern.compile(
-            "^\\s*BEGIN\\s*:1\\s*:=\\s*([A-Za-z0-9_$]+\\.[A-Za-z0-9_$]+)\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
-
     /** Real gap this closes, scoped narrowly -- see the {@code warp-adapt-plsql-shim-reach-plan}
      * memory note for the full writeup: plain Emulate mode (no real Oracle backend at all) used to
      * refuse EVERY PL/SQL-shaped statement outright, even though Shim/pg_oracle's own DBMS_*
@@ -2017,15 +2002,14 @@ public final class RequestLoop {
      * this narrow scope, so the caller falls through to {@code handlePlSqlExecute}'s existing,
      * unchanged behavior. */
     private boolean tryHandleShimBuiltinCall(ExecuteRequest request, TtcWriter w, int callNumber) throws SQLException {
-        java.util.regex.Matcher funcMatch = SHIM_FUNC_CALL_PATTERN.matcher(request.sqlText);
-        boolean isFunctionCall = funcMatch.find();
-        java.util.regex.Matcher m = isFunctionCall ? funcMatch : SHIM_PROC_CALL_PATTERN.matcher(request.sqlText);
-        if (!isFunctionCall && !m.find()) {
+        PlSqlSingleCall call = PlSqlSingleCall.parse(request.sqlText);
+        if (call == null) {
             return false;
         }
-        String name = m.group(1);
+        String name = call.name();
+        boolean isFunctionCall = call.isFunction();
         ShimBuiltinCatalog.Signature sig = ShimBuiltinCatalog.lookup(name);
-        if (sig == null || sig.hasReturnValue() != isFunctionCall) {
+        if (sig == null || sig.hasReturnValue() != isFunctionCall || call.argumentCount() != sig.inParamCount()) {
             return false;
         }
         int expectedBindCount = sig.inParamCount() + (isFunctionCall ? 1 : 0);
