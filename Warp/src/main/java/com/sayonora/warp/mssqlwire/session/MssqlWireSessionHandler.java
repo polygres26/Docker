@@ -63,6 +63,8 @@ public final class MssqlWireSessionHandler implements Runnable {
     // (handle -> SQL text) and re-executed per sp_execute, so they need no pin.
     private final com.sayonora.warp.core.SessionConnectionLease lease;
     private boolean inTransaction;
+    // SQL Server's @@TRANCOUNT while inTransaction: only the COMMIT that takes it to zero commits anything
+    private int tranCount;
     // SET IMPLICIT_TRANSACTIONS ON (what mssql-jdbc / FreeTDS send for autocommit=false): SQL Server starts the
     // transaction at the next statement, not at the SET. Tracked as a mode, so an idle autocommit-off client holds
     // no backend connection; the connection is borrowed and pinned when the first statement that is not a plain
@@ -384,30 +386,11 @@ public final class MssqlWireSessionHandler implements Runnable {
     private static final Pattern USE_DATABASE = Pattern.compile(
             "^\\s*use\\s+(?:\\[[^\\]]+\\]|\"[^\"]+\"|\\w+)\\s*;?\\s*$", Pattern.CASE_INSENSITIVE);
 
-    // Real client behavior, not something this project's own hand-written tests would have
-    // exercised: mssql-jdbc (and other TDS clients) manage a client-driven transaction by sending
-    // literal batches like "IF @@TRANCOUNT > 0 COMMIT TRAN" for Connection#commit()/rollback(),
-    // rather than relying on a TDS-level transaction descriptor. executeQuery always opens its
-    // backend connection with autoCommit(true) (mssqlwire has no real cross-statement transaction
-    // support today -- every statement commits itself, same limitation noted for pgwire session
-    // pooling elsewhere in this codebase), so these batches are pure client-side bookkeeping with
-    // nothing for the backend to actually do -- sending them through would either hit a syntax
-    // error (Postgres doesn't understand T-SQL's IF/TRAN grammar) or, worse, silently execute
-    // unrelated SQL if a translation happened to produce something parseable. No-op them the same
-    // way SET_STATEMENT already is. Found live via MssqlJdbcIntegrationTest -- a real driver, not
-    // a hand-constructed test payload, is what surfaced this.
-    // NOT anchored to the start of the batch: confirmed live (WARP_DEBUG_MSSQL_SQL) that
-    // mssql-jdbc's Connection#setAutoCommit(true) sends these concatenated in ONE batch --
-    // "set implicit_transactions off IF @@TRANCOUNT > 0 COMMIT TRAN" -- so an anchored "must be
-    // the very first token" pattern misses the COMMIT/ROLLBACK entirely once something else
-    // (like the SET here) comes first in the same batch. IMPLICIT_TRANSACTIONS ON/OFF is
-    // mssql-jdbc's OWN Connection#setAutoCommit(false/true) implementation -- SQL Server's native
-    // "next statement implicitly opens a transaction" mode, not a TDS-level flag -- confirmed the
-    // same way mywire's own SET autocommit=0/1 finding was.
-    private static final Pattern TRANSACTION_CONTROL_STATEMENT = Pattern.compile(
-            "IF\\s+@@TRANCOUNT|BEGIN\\s+TRAN|COMMIT\\s+TRAN|ROLLBACK\\s+TRAN|IMPLICIT_TRANSACTIONS",
-            Pattern.CASE_INSENSITIVE);
-
+    // mssql-jdbc (and other TDS clients) manage a client-driven transaction by sending literal batches rather than
+    // relying on a TDS-level transaction descriptor: "IF @@TRANCOUNT > 0 COMMIT TRAN" for Connection#commit(), and
+    // "set implicit_transactions off IF @@TRANCOUNT > 0 COMMIT TRAN" -- ONE batch -- for setAutoCommit(true), where
+    // IMPLICIT_TRANSACTIONS is SQL Server's own "next statement opens a transaction" mode. Warp carries these out on the
+    // session's backend connection; Postgres would not understand them.
     // Cheap first look: only a batch containing one of these can be transaction control, and only it is taken apart.
     private static final Pattern TRANSACTION_CONTROL_HINT = Pattern.compile(
             "\\b(?:BEGIN|COMMIT|ROLLBACK|SAVE|IMPLICIT_TRANSACTIONS)\\b|@@TRANCOUNT", Pattern.CASE_INSENSITIVE);
@@ -430,6 +413,7 @@ public final class MssqlWireSessionHandler implements Runnable {
             }
         } finally {
             inTransaction = false;
+            tranCount = 0;
             pendingBegin = false;
             lease.releaseIfIdle();
         }
@@ -441,12 +425,24 @@ public final class MssqlWireSessionHandler implements Runnable {
 
     private void beginTransaction(String name) {
         if (inTransaction) {
-            return; // a nested BEGIN TRAN: starting over would forget the open transaction's savepoints
+            tranCount++; // nested: starting over would forget the open transaction's savepoints
+            return;
         }
         inTransaction = true;
+        // under IMPLICIT_TRANSACTIONS the BEGIN TRAN that finds no transaction opens two levels
+        tranCount = implicitTransactions ? 2 : 1;
         pendingBegin = true;
         transactionName = name;
         routingExecutor.beginTransaction();
+    }
+
+    /** COMMIT TRAN: one level less, and a commit only when it was the last. Without a transaction it does nothing. */
+    private void commitTransaction() throws SQLException {
+        if (tranCount > 1) {
+            tranCount--;
+        } else if (inTransaction) {
+            endTransaction(true);
+        }
     }
 
     /** Borrows and pins the backend connection for the transaction the client is in (BEGIN TRAN) or implicitly
@@ -468,6 +464,7 @@ public final class MssqlWireSessionHandler implements Runnable {
         }
         if (!inTransaction) {
             inTransaction = true;
+            tranCount = 1;
             transactionName = null;
             routingExecutor.beginTransaction();
         }
@@ -483,56 +480,50 @@ public final class MssqlWireSessionHandler implements Runnable {
         switch (batch.kind()) {
             case SAVE -> saveTransaction(batch.name(), batch.onlyInTransaction());
             case BEGIN_AND_SAVE -> {
-                beginTransaction(null);
+                if (!inTransaction) {
+                    beginTransaction(null);
+                    tranCount = 1; // the batch itself commits the second level of IMPLICIT_TRANSACTIONS
+                }
                 saveTransaction(batch.name(), false);
             }
             case ROLLBACK_NAMED, ROLLBACK_VARIABLE -> rollbackTransaction(batch);
-            case ROLLBACK, COMMIT -> {
-                if (inTransaction) {
-                    endTransaction(batch.kind() == TsqlTransactionBatch.Kind.COMMIT);
-                }
-            }
+            case ROLLBACK -> rollbackWholeTransaction();
+            case COMMIT -> commitTransaction();
+            case SEQUENCE -> runSteps(batch.steps());
             case UNSUPPORTED -> throw unsupportedSavepointBatch();
-            default -> {
-                return handleOtherTransactionBatch(batch);
+            case MIXED -> throw sqlServerError(50000, "Warp does not run transaction statements together with other "
+                    + "statements in one batch; send them separately. Nothing in this batch was run.");
+            case OTHER -> {
+                return false;
             }
         }
         return true;
     }
 
-    /** Batches that mention transaction control among other things: the batch as a whole stands for its transaction
-     * effect and is not sent to the backend. Checked in this exact order -- ROLLBACK/COMMIT before
-     * IMPLICIT_TRANSACTIONS ON -- because a real {@code setAutoCommit(true)} batch contains BOTH "IMPLICIT_TRANSACTIONS
-     * OFF" and a trailing "COMMIT TRAN": the COMMIT is the real action, the IMPLICIT_TRANSACTIONS OFF alone doesn't end
-     * anything by itself. */
-    private boolean handleOtherTransactionBatch(TsqlTransactionBatch batch) throws SQLException {
-        if (!TRANSACTION_CONTROL_STATEMENT.matcher(batch.code()).find()) {
-            return false;
+    private void rollbackWholeTransaction() throws SQLException {
+        if (inTransaction) {
+            endTransaction(false);
         }
-        String upper = batch.code().toUpperCase(java.util.Locale.ROOT);
-        // The mode switch is independent of what else the batch says: mssql-jdbc's setAutoCommit(true) is ONE batch
-        // "SET IMPLICIT_TRANSACTIONS OFF IF @@TRANCOUNT > 0 COMMIT TRAN" (mode off AND commit).
-        java.util.regex.Matcher implicit = IMPLICIT_TRANSACTIONS_SWITCH.matcher(upper);
-        if (implicit.find()) {
-            implicitTransactions = "ON".equals(implicit.group(1));
-        }
-        if (upper.contains("ROLLBACK")) {
-            if (inTransaction) {
-                endTransaction(false);
+    }
+
+    /** The statements of a batch made of transaction statements and session options, in order. */
+    private void runSteps(List<TsqlTransactionBatch.Step> steps) throws SQLException {
+        for (TsqlTransactionBatch.Step step : steps) {
+            if (step.condition() != null && !step.condition().holds(tranCount)) {
+                continue;
             }
-        } else if (upper.contains("COMMIT")) {
-            if (inTransaction) {
-                endTransaction(true);
+            switch (step.op()) {
+                case BEGIN -> beginTransaction(step.name());
+                case COMMIT -> commitTransaction();
+                case ROLLBACK -> rollbackWholeTransaction();
+                // turning the mode off ends no transaction that is already open
+                case IMPLICIT_ON -> implicitTransactions = true;
+                case IMPLICIT_OFF -> implicitTransactions = false;
+                case BLOCK -> runSteps(step.block());
+                case OPTION -> {
+                }
             }
-        } else if (upper.contains("IMPLICIT_TRANSACTIONS")) {
-            // "...OFF" with no COMMIT/ROLLBACK alongside it (the ROLLBACK/COMMIT branches above
-            // already handle the common combined-batch case) -- nothing further to do; leaving
-            // any currently-open transaction exactly as it is matches real SQL Server, where
-            // turning implicit_transactions off doesn't itself end an already-open transaction.
-        } else if (upper.contains("BEGIN")) {
-            beginTransaction(batch.beginName());
         }
-        return true;
     }
 
     private void saveTransaction(String name, boolean onlyInTransaction) throws SQLException {
