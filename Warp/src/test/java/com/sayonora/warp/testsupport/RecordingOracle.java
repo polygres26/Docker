@@ -79,7 +79,8 @@ public final class RecordingOracle {
             if (method.startsWith("execute")) {
                 executed.add(args != null && args.length > 0 && args[0] instanceof String sql ? sql : preparedSql);
             }
-            return null;
+            // What the pipeline reads after a plain statement that returned no rows.
+            return method.equals("getGeneratedKeys") ? proxy(ResultSet.class, (m, a) -> null) : null;
         });
     }
 
