@@ -65,10 +65,12 @@ import org.slf4j.LoggerFactory;
  * ShardJoinExecutor}'s own matching javadoc section and {@link SemiJoinPushdown}'s own javadoc for
  * the full mechanism, shared by both classes.
  *
+ * <p><b>Access rules</b>: the firewall and {@code AccessControlStage}'s row-filter/column-mask rewriting
+ * run earlier in the pipeline, so nothing may call this class around them. A mount whose dialect has a
+ * native RLS/VPD initializer is also given the caller's session context.
+ *
  * <p><b>Deliberately narrow scope, still</b>: a fresh Calcite connection built per statement (no
- * connection cache), no native RLS/VPD session pass-through for the federated connection (this
- * statement's own {@code AccessControlStage} row-filter/column-mask SQL rewriting, already run
- * earlier in the pipeline, is the only enforcement for now), and no schema auto-discovery -- every
+ * connection cache), and no schema auto-discovery of its own -- every
  * backend mounts exactly the one schema its own {@link RouterStage.SchemaRule} names. A federated
  * backend can now be Postgres OR Oracle (real cross-engine JOIN federation, e.g. a Postgres
  * {@code customers} table joined against an Oracle {@code orders} table, the same shape Omnigate's
@@ -200,7 +202,9 @@ public final class SchemaFederationStage implements PipelineStage {
     public ExecutionResult executeWithMounts(Map<String, BackendMount> mounts, Statement statement) throws SQLException {
         String sql = stripTrailingSemicolon(SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect()));
         String originalSql = stripTrailingSemicolon(statement.sqlText());
-        Connection calciteConnection = DriverManager.getConnection("jdbc:calcite:caseSensitive=false");
+        // unquotedCasing only matters to a statement with bind parameters, which Calcite parses itself (see below)
+        Connection calciteConnection = DriverManager.getConnection(
+                "jdbc:calcite:caseSensitive=false;unquotedCasing=UNCHANGED");
         List<Connection> statsConnections = new ArrayList<>();
         Map<String, Connection> schemaToStatsConnection = new java.util.LinkedHashMap<>();
         Map<String, String> schemaNameToBackendName = new java.util.LinkedHashMap<>();
@@ -221,6 +225,7 @@ public final class SchemaFederationStage implements PipelineStage {
             Map<String, LeafScanProfiler.MountedBackend> mountToBackend = new java.util.LinkedHashMap<>();
             Map<String, SqlDialect> mountDialects = new java.util.LinkedHashMap<>();
             SqlDialect dialect = null;
+            boolean nativeRls = false;
             for (Map.Entry<String, BackendMount> entry : mounts.entrySet()) {
                 String schemaName = entry.getKey();
                 String backendName = entry.getValue().backendName();
@@ -261,6 +266,7 @@ public final class SchemaFederationStage implements PipelineStage {
                 // since it only ever reads the one Statement this federated execution is for.
                 com.sayonora.warp.core.access.NativeRlsSessionInitializer rlsInitializer =
                         nativeRlsInitializers.get(target.dialect());
+                nativeRls |= rlsInitializer != null;
                 DataSource dataSource = rlsInitializer == null ? rawDataSource
                         : new com.sayonora.warp.core.access.NativeRlsAwareDataSource(
                                 rawDataSource, rlsInitializer, statement::accessContext);
@@ -299,6 +305,14 @@ public final class SchemaFederationStage implements PipelineStage {
                 sql = applySemiJoinPushdown(sql, schemaNameToBackendName, schemaToStatsConnection, statisticsStore, calciteConnection);
             }
 
+            // A plan prepared from a RelNode (below) has no parameters at all in Calcite, so a statement with
+            // bind parameters -- a client's own, or the ones AccessControlStage's row filter adds -- is prepared
+            // from its text instead. The values stay parameters all the way to the backends, never SQL text.
+            if (!statement.bindParams().isEmpty()) {
+                return executeWithBinds(calciteConnection, sql, originalSql, statement,
+                        String.join(",", schemaNameToBackendName.values()));
+            }
+
             FrameworkConfig config = Frameworks.newConfigBuilder()
                     .defaultSchema(rootSchema)
                     .parserConfig(org.apache.calcite.sql.parser.SqlParser.config()
@@ -328,7 +342,10 @@ public final class SchemaFederationStage implements PipelineStage {
             // ParallelJoinPlanner actually validates (a single two-backend INNER equi-join with no
             // bind parameters) -- any other shape (or the flag being off) falls straight through to
             // the unchanged sequential RelRunner path below, so this is purely additive.
-            if (mounts.size() == 2 && parallelJoinEnabled()) {
+            // The parallel engine reads its leaves over connections of its own, which no native RLS/VPD
+            // initializer has set up, so a mount that has one keeps the statement on the sequential path.
+            boolean parallel = parallelJoinEnabled() && !nativeRls;
+            if (mounts.size() == 2 && parallel) {
                 ParallelJoinPlanner.Plan parallelPlan = ParallelJoinPlanner.tryPlan(
                         optimized, mountDialects, mountToBackend, !statement.bindParams().isEmpty(), statisticsStore);
                 if (parallelPlan != null) {
@@ -348,7 +365,7 @@ public final class SchemaFederationStage implements PipelineStage {
                                 + "path for this query ({})", e.toString());
                     }
                 }
-            } else if (mounts.size() >= 3 && parallelJoinEnabled()) {
+            } else if (mounts.size() >= 3 && parallel) {
                 // Star-topology (hub + independent spokes) extension, ported from the sibling
                 // a prior internal reference implementation -- tried FIRST, since it's provably at least as good as the
                 // linear chain for the shape it handles (see ParallelJoinPlanner's own star-topology
@@ -430,6 +447,40 @@ public final class SchemaFederationStage implements PipelineStage {
                 }
             }
             calciteConnection.close();
+        }
+    }
+
+    private ExecutionResult executeWithBinds(Connection calciteConnection, String sql, String originalSql,
+            Statement statement, String backendsLabel) throws SQLException {
+        String planText = planStore == null ? null : capturePlanTextOrNull(calciteConnection, sql, backendsLabel);
+        long startNanos = System.nanoTime();
+        try {
+            PreparedStatement prepared;
+            try {
+                prepared = calciteConnection.prepareStatement(sql);
+            } catch (SQLException e) {
+                // Calcite's own message only repeats the statement; the reason is at the bottom of the cause chain
+                Throwable reason = e;
+                while (reason.getCause() != null) {
+                    reason = reason.getCause();
+                }
+                throw ErrorCatalog.sqlExceptionWithCause("ERR_SHARD_JOIN_PLAN_FAILED", e, originalSql, reason.getMessage());
+            }
+            try (PreparedStatement ps = prepared) {
+                ExecutionResult result = JdbcBackendExecutor.executeOnPreparedStatement(ps, statement.bindParams());
+                if (planStore != null) {
+                    long rowCount = result.isQuery() ? result.rows().size() : result.updateCount();
+                    planStore.record(backendsLabel, originalSql, planText, elapsedMillisSince(startNanos), rowCount, true,
+                            null, List.of());
+                }
+                return result;
+            }
+        } catch (SQLException e) {
+            if (planStore != null) {
+                planStore.record(backendsLabel, originalSql, planText, elapsedMillisSince(startNanos), 0, false,
+                        e.getMessage(), List.of());
+            }
+            throw e;
         }
     }
 

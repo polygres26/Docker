@@ -78,17 +78,20 @@ public final class MySqlWireSessionHandler implements Runnable {
     // temp tables, LAST_INSERT_ID(), ...). See SessionConnectionLease. Prepared statements are client-side
     // (statement id -> SQL text) and re-executed per COM_STMT_EXECUTE, so they need no pin.
     private final com.sayonora.warp.core.SessionConnectionLease lease;
+    // Native (bridge) mode: the session's connection to the real MySQL backend, held for as long as MySQL says a
+    // transaction is open on it; see NativeBackendSession. Null in translated mode, which uses the lease above.
+    private final com.sayonora.warp.core.NativeBackendSession nativeSession;
     private boolean inTransaction;
     // "SET autocommit = 0" (what mysql-connector-j / pymysql send for autocommit=false): MySQL starts the
     // transaction at the next statement, not at the SET. Tracked as a mode, so an idle autocommit=0 client holds
-    // no backend connection; the connection is borrowed and pinned when the first statement that is not a plain
-    // read runs (see executeQuery) and released at COMMIT/ROLLBACK, after which the mode is still on.
+    // no backend connection; the connection is borrowed and pinned when the first statement that might write
+    // runs (see ensurePhysicalTransaction) and released at COMMIT/ROLLBACK, after which the mode is still on.
     private boolean implicitTransactions;
     // START TRANSACTION / BEGIN: the transaction exists logically (inTransaction) from here, but the backend
-    // connection is only borrowed and pinned by the first statement that is not a plain read (ensurePhysical
+    // connection is only borrowed and pinned by the first statement that might write (ensurePhysical
     // Transaction) -- a driver that begins a transaction right after connecting must not pin a connection while
     // idle. Reads before that first write run in autocommit mode, which is indistinguishable at the backend's
-    // READ COMMITTED level.
+    // READ COMMITTED level. A SELECT calling a function Warp does not know to be read-only might write.
     private boolean pendingBegin;
     // MySQL's LAST_INSERT_ID() is per-session state; with the connection released after every statement it is
     // answered from the generated key of this session's last INSERT instead of from the backend.
@@ -146,6 +149,23 @@ public final class MySqlWireSessionHandler implements Runnable {
         this.terminalExecutor.bindLease(lease);
         this.routingExecutor.withSessionStatePredicate(
                 () -> lease.hasSettings() || lease.isPinned() || lease.inTransaction());
+        this.nativeSession = options.mywireNativeBackend() && backendRegistry != null
+                ? new com.sayonora.warp.core.NativeBackendSession(backendRegistry, nativeBackendName(options),
+                        new MySqlNativeTransactions(), routingExecutor)
+                : null;
+    }
+
+    private static String nativeBackendName(ServerOptions options) {
+        return options.mywireNativeViaDualPort()
+                ? com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DUAL_PORT_NAME
+                : com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DEFAULT_NAME;
+    }
+
+    /** True if the client's statements run on this session's own native backend connection. A session routed at connect
+     * time to a backend it may not leave never uses that connection; its transactions are tracked as in translated
+     * mode, on the routed backend. */
+    private boolean onNativeBackend() {
+        return nativeSession != null && route.permitsDefault();
     }
 
     @Override
@@ -193,6 +213,9 @@ public final class MySqlWireSessionHandler implements Runnable {
             } catch (SQLException ignoredOnSessionTeardown) {
 
             }
+            if (nativeSession != null) {
+                nativeSession.close();
+            }
             lease.close();
         }
     }
@@ -202,13 +225,9 @@ public final class MySqlWireSessionHandler implements Runnable {
     // Connection#setAutoCommit(boolean), which it implements by sending a literal
     // "SET autocommit = 0/1" statement -- not a TDS/wire-level flag, plain SQL text, the same as
     // real MySQL itself expects. Both need to actually toggle this session's real backend
-    // connection, not be swallowed as a no-op the way SET_STATEMENT already does for every other
-    // SET.
+    // connection; the verbs are handled here, SET by handleSet.
     private static final java.util.Set<String> TXN_CONTROL_WORDS =
             java.util.Set.of("start", "begin", "commit", "rollback", "savepoint", "release");
-    private static final java.util.regex.Pattern SET_AUTOCOMMIT = java.util.regex.Pattern.compile(
-            "^\\s*set\\s+(?:session\\s+|@@(?:session\\.)?)?autocommit\\s*=\\s*'?(0|1|off|on|false|true)'?\\s*$",
-            java.util.regex.Pattern.CASE_INSENSITIVE);
 
     private void endTransaction(boolean commit) throws SQLException {
         boolean doCommit = commit && !routingExecutor.mustRollBack();
@@ -243,8 +262,9 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
         // warp_invalidate reads like a plain SELECT but belongs to the transaction: it takes effect at COMMIT.
         if (!CacheCommands.isInvalidateCall(sql, SourceDialect.MYSQL)
-                && lease.pinReason() == null && !lease.hasSettings() && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.MYSQL, sql)) {
-            return; // nothing to keep on the connection yet
+                && lease.pinReason() == null && !lease.hasSettings()
+                && com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.MYSQL, sql)) {
+            return; // nothing to keep on the connection yet, and nothing a ROLLBACK would have to undo
         }
         beginPhysicalTransaction();
     }
@@ -278,24 +298,6 @@ public final class MySqlWireSessionHandler implements Runnable {
 
     private boolean handleTransactionControl(String sql) throws SQLException {
         refuseTransactionBatch(sql);
-        java.util.regex.Matcher autocommit = SET_AUTOCOMMIT.matcher(sql);
-        if (autocommit.matches()) {
-            boolean enable = switch (autocommit.group(1).toLowerCase(java.util.Locale.ROOT)) {
-                case "0", "off", "false" -> false;
-                default -> true;
-            };
-            if (!enable) {
-                implicitTransactions = true;
-            } else {
-                implicitTransactions = false;
-                if (inTransaction) {
-                    // Real MySQL commits whatever's pending when autocommit is turned back on
-                    // mid-transaction -- matching that rather than silently discarding it.
-                    endTransaction(true);
-                }
-            }
-            return true;
-        }
         String verb = SqlTokens.firstWord(SourceDialect.MYSQL, sql);
         if (!TXN_CONTROL_WORDS.contains(verb)) {
             return false;
@@ -547,9 +549,11 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
     }
 
-    /** COM_INIT_DB / {@code USE db}: re-resolves this connection's route for the new database name.
-     * A strict-mode rejection is MySQL error 1049 and leaves the current route unchanged. */
+    /** COM_INIT_DB / {@code USE db}: re-resolves this connection's route for the new database name, and in bridge mode
+     * changes the database on the session's backend connection. A strict-mode rejection is MySQL error 1049 and, like a
+     * backend's refusal, leaves the current route unchanged. */
     private void switchDatabase(OutputStream out, MySqlPacket packets, String database) throws IOException {
+        com.sayonora.warp.core.ConnectionRoute previous = route;
         if (backendRegistry != null) {
             com.sayonora.warp.core.ConnectionRoute next = backendRegistry.connectionRouter().resolve(
                     com.sayonora.warp.core.ConnectionRouter.PROTO_MYSQL, database.strip(), loginUser);
@@ -560,7 +564,28 @@ public final class MySqlWireSessionHandler implements Runnable {
             }
             route = next;
         }
+        if (onNativeBackend() && !route.isRouted()) {
+            // statements run on the real backend as written, so it has to be in the database the client believes in
+            String use = "USE `" + database.strip().replace("`", "``") + "`";
+            try {
+                executeNative(nativeStatement(use, List.of()), use);
+            } catch (SQLException e) {
+                route = previous;
+                writeError(out, packets, use, e);
+                return;
+            }
+        }
         packets.writePayload(out, MySqlMessages.okPacket(0));
+    }
+
+    /** The statement as the pipeline takes it in bridge mode. */
+    private Statement nativeStatement(String sql, List<Object> bindParams) {
+        Statement statement = route.apply(Statement.of(SourceDialect.MYSQL, sql, bindParams));
+        // Dual-port mode's own native listener pins its target: see the comment where statements are run.
+        return options.mywireNativeViaDualPort()
+                ? statement.withRouting(statement.workloadClass(),
+                        com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DUAL_PORT_NAME)
+                : statement;
     }
 
     private static final java.util.regex.Pattern USE_DATABASE = java.util.regex.Pattern.compile(
@@ -596,7 +621,11 @@ public final class MySqlWireSessionHandler implements Runnable {
     private void handlePrepare(OutputStream out, MySqlPacket packets, String sql) throws IOException {
         if (!options.mywireNativeBackend()) {
             try {
-                refuseTransactionBatch(sql);
+                if (MySqlSetQuery.startsWithSet(sql)) {
+                    MySqlSetQuery.actions(sql, null); // refused now, as at execution
+                } else {
+                    refuseTransactionBatch(sql);
+                }
             } catch (SQLException e) {
                 packets.writePayload(out, MySqlMessages.errPacket(e.getErrorCode(), e.getSQLState(), e.getMessage()));
                 return;
@@ -620,21 +649,19 @@ public final class MySqlWireSessionHandler implements Runnable {
             // right after unless pinned). Inside one it must NOT touch the session's connection -- a probe that
             // fails (MySQL-only syntax) would abort the client's open transaction -- so it takes a separate,
             // short-lived borrow exactly as before multiplexing.
+            // A bridge session that keeps its connection (transaction, USE, temporary table) is described there: the
+            // tables it names may not exist anywhere else.
             boolean native_ = options.mywireNativeBackend();
-            boolean separate = native_ || lease.inTransaction();
+            boolean own = onNativeBackend() && nativeSession.keepsConnection();
+            boolean separate = !own && (native_ || lease.inTransaction());
             Connection backend = null;
             try {
-                backend = native_ ? MySqlBackendConnections.open(options)
-                        : separate ? PgConnections.open(options) : lease.acquire();
-                try (PreparedStatement ps = backend.prepareStatement(sql)) {
-                    ResultSetMetaData md = ps.getMetaData();
-                    if (md != null) {
-                        List<String> names = new ArrayList<>();
-                        for (int i = 1; i <= md.getColumnCount(); i++) {
-                            names.add(md.getColumnLabel(i));
-                        }
-                        columnNames = names;
-                    }
+                if (own) {
+                    columnNames = nativeSession.onOwnConnection(connection -> describe(connection, sql, true));
+                } else {
+                    backend = native_ ? MySqlBackendConnections.open(options)
+                            : separate ? PgConnections.open(options) : lease.acquire();
+                    columnNames = describe(backend, sql, native_);
                 }
             } catch (SQLException e) {
                 log.debug("mywire: could not fetch prepare-time column metadata for \"{}\" -- "
@@ -649,7 +676,7 @@ public final class MySqlWireSessionHandler implements Runnable {
                             // best effort
                         }
                     }
-                } else {
+                } else if (!own) {
                     lease.releaseIfIdle();
                 }
             }
@@ -678,6 +705,24 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
         if (!columnNames.isEmpty()) {
             packets.writePayload(out, MySqlMessages.eofPacket());
+        }
+    }
+
+    private static List<String> describe(Connection backend, String sql, boolean mysql) throws SQLException {
+        // Connector/J prepares on the client by default, and a client-side statement answers getMetaData() by executing
+        // the query -- a SELECT calling a function that writes would write at PREPARE. The server can describe a
+        // statement without running it.
+        try (PreparedStatement ps = mysql
+                ? backend.unwrap(com.mysql.cj.jdbc.JdbcConnection.class).serverPrepareStatement(sql)
+                : backend.prepareStatement(sql)) {
+            ResultSetMetaData md = ps.getMetaData();
+            List<String> names = new ArrayList<>();
+            if (md != null) {
+                for (int i = 1; i <= md.getColumnCount(); i++) {
+                    names.add(md.getColumnLabel(i));
+                }
+            }
+            return names;
         }
     }
 
@@ -722,109 +767,105 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
     }
 
-    private static final java.util.regex.Pattern SET_STATEMENT =
-            java.util.regex.Pattern.compile("^\\s*set\\s+", java.util.regex.Pattern.CASE_INSENSITIVE);
-
-    // Every OTHER "SET ..." is a silent no-op (see SET_STATEMENT's own use below) -- correct for
-    // something with no real backend-session equivalent (sql_mode, character_set_*), but
-    // time_zone is a real, common exception: any app relying on it (session-local date/time
-    // rendering, TIMESTAMPDIFF/CONVERT_TZ-style logic) got silently wrong results using whatever
-    // timezone the backend Postgres session happened to default to, no error, nothing to notice.
-    // Scope, deliberately narrow: only a UTC numeric-offset value ('+05:00'/'-08:00') or the
-    // literal "UTC" is translated to Postgres's own SET TIME ZONE -- both dialects accept that
-    // exact syntax unchanged, so no translation of the VALUE itself is needed, just the statement
-    // shape. A real IANA zone name ('America/New_York') also happens to work identically in both
-    // (Postgres accepts the same names), so it's allowed through too. MySQL's "SYSTEM" keyword
-    // has no equivalent meaning here (there is no real MySQL system config to defer to) and is
-    // left as a no-op, same as before this fix.
-    private static final java.util.regex.Pattern SET_TIME_ZONE = java.util.regex.Pattern.compile(
-            "^\\s*set\\s+(?:session\\s+|@@(?:session\\.)?)?time_zone\\s*=\\s*'([^']+)'\\s*$",
-            java.util.regex.Pattern.CASE_INSENSITIVE);
-
-    /** @return true if {@code sql} was a real {@code SET time_zone} this rewrote and executed for
-     *      real against {@code connection} -- false (nothing done) for anything else, including
-     *      MySQL's "SYSTEM" keyword, left to the generic SET_STATEMENT no-op. */
-    private static boolean handleSetTimeZone(com.sayonora.warp.core.SessionConnectionLease lease, String sql)
-            throws SQLException {
-        java.util.regex.Matcher m = SET_TIME_ZONE.matcher(sql);
-        if (!m.matches()) {
-            return false;
+    /**
+     * A query that begins with SET, in translated mode. Nothing of it reaches the pipeline: {@link MySqlSetQuery} reads
+     * all of it first, refusing one that holds anything but SET statements, and Warp then carries out the settings it
+     * knows and acknowledges the rest. Settings that live on the default backend are skipped for a session routed
+     * elsewhere.
+     */
+    private void handleSet(OutputStream out, MySqlPacket packets, String sql, List<Object> bindParams)
+            throws IOException {
+        try {
+            List<MySqlSetQuery.Action> actions;
+            try {
+                actions = MySqlSetQuery.actions(sql, bindParams);
+            } catch (SQLException e) {
+                failedStatementLog.record(SourceDialect.MYSQL, sql,
+                        FailedStatementLog.FailureType.UNTRANSLATABLE, null, null, e.getMessage());
+                throw e;
+            }
+            try {
+                for (MySqlSetQuery.Action action : actions) {
+                    switch (action.setting()) {
+                        case AUTOCOMMIT -> setAutocommit(Boolean.parseBoolean(action.value()));
+                        case TIME_ZONE -> {
+                            if (route.permitsDefault()) {
+                                setTimeZone(action.value());
+                            }
+                        }
+                        case ISOLATION_LEVEL -> {
+                            if (route.permitsDefault()) {
+                                setIsolationLevel(action.value());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                lease.releaseIfIdle();
+            }
+        } catch (SQLException e) {
+            writeError(out, packets, e);
+            return;
         }
-        String value = m.group(1);
-        if ("system".equalsIgnoreCase(value)) {
-            return false;
+        packets.writePayload(out, MySqlMessages.okPacket(0));
+    }
+
+    private static void writeError(OutputStream out, MySqlPacket packets, SQLException e) throws IOException {
+        String state = sqlState(e);
+        // a vendor code is already MySQL's own (Warp raised it); the Postgres driver never sets one
+        int number = e.getErrorCode() > 0 ? e.getErrorCode()
+                : SqlStateErrorMapper.toMySqlError(state, e.getMessage());
+        packets.writePayload(out, MySqlMessages.errPacket(number, state,
+                e.getMessage() == null ? "backend error" : e.getMessage()));
+    }
+
+    /** As in MySQL, turning autocommit back on commits what is pending; setting it to what it already is does nothing. */
+    private void setAutocommit(boolean on) throws SQLException {
+        boolean turnedOn = on && implicitTransactions;
+        implicitTransactions = !on;
+        if (turnedOn && inTransaction) {
+            endTransaction(true);
+        }
+    }
+
+    private static final java.util.regex.Pattern UTC_OFFSET = java.util.regex.Pattern.compile("[+-]\\d{1,2}:\\d{2}");
+
+    // time_zone is a real, common setting any app relying on it (session-local date/time
+    // rendering, TIMESTAMPDIFF/CONVERT_TZ-style logic) gets silently wrong results without. Zone
+    // names go to Postgres's own SET TIME ZONE unchanged. An offset has to be given to it as an
+    // interval: Postgres reads the bare string '+05:00' the POSIX way, as five hours WEST of UTC.
+    // MySQL's "SYSTEM" keyword has no equivalent meaning here (there is no real MySQL system
+    // config to defer to) and is ignored.
+    private void setTimeZone(String value) throws SQLException {
+        if (value.isEmpty() || "system".equalsIgnoreCase(value)) {
+            return;
         }
         // A plain session setting: recorded on the lease and replayed on whichever backend connection the session
         // gets next instead of pinning it (see SessionConnectionLease#recordSetting).
-        String statement = "SET TIME ZONE '" + value.replace("'", "''") + "'";
+        String zone = UTC_OFFSET.matcher(value).matches()
+                ? "INTERVAL '" + value + "' HOUR TO MINUTE"
+                : "'" + value.replace("'", "''") + "'";
+        applySetting("timezone", "SET TIME ZONE " + zone, "SET time_zone");
+    }
+
+    // MySQL and Postgres share the exact same four standard isolation level names, so no value
+    // translation is needed, just the statement shape.
+    private void setIsolationLevel(String level) throws SQLException {
+        applySetting("default_transaction_isolation",
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " + level,
+                "SET TRANSACTION ISOLATION LEVEL");
+    }
+
+    private void applySetting(String name, String statement, String what) throws SQLException {
         if (lease.inTransaction()) {
-            lease.pinSessionState("SET time_zone inside a transaction"); // a rollback would undo it: keep the connection
+            lease.pinSessionState(what + " inside a transaction"); // a rollback would undo it: keep the connection
         }
         try (java.sql.Statement stmt = lease.acquire().createStatement()) {
             stmt.execute(statement);
         }
         if (!lease.inTransaction()) {
-            lease.recordSetting("timezone", statement);
+            lease.recordSetting(name, statement);
         }
-        return true;
-    }
-
-    // "SET NAMES 'utf8mb4'" -- sent by essentially every real MySQL client/driver at connection
-    // time, previously a silent no-op like every other SET. Real gap, found auditing this
-    // frontend for GA transparency: an app inserting non-ASCII data (the entire point of
-    // requesting a specific charset) got whatever encoding the backend Postgres session happened
-    // to default to instead, with no error -- a genuine, silent correctness gap for non-Latin
-    // text. Scope, deliberately narrow: only the common MySQL charset names that have a real,
-    // unambiguous Postgres equivalent are translated; an unrecognized charset name is left as a
-    // no-op (same as before this fix) rather than guessed at.
-    private static final java.util.regex.Pattern SET_NAMES = java.util.regex.Pattern.compile(
-            "^\\s*set\\s+names\\s+'?([A-Za-z0-9_]+)'?", java.util.regex.Pattern.CASE_INSENSITIVE);
-    // UTF8-family only, deliberately -- found live: actually issuing "SET client_encoding =
-    // 'LATIN1'" against terminalExecutor's own backend connection breaks pgjdbc ITSELF ("The JDBC
-    // driver requires client_encoding to be UTF8 for correct operation"), since that's the SAME
-    // connection Warp's own backend driver depends on for every other statement in the session,
-    // not a separate client-facing-only setting. UTF8/utf8mb4/utf8mb3 (MySQL 8's own default) are
-    // the overwhelmingly common real request anyway and are a genuine no-op here (pgjdbc's
-    // connection is already UTF8), so this still correctly ACKs the client's request instead of
-    // silently ignoring it -- it just never issues a SQL statement pgjdbc itself couldn't survive.
-    // A non-UTF8 charset request is left as a no-op, same as before this fix, rather than
-    // corrupting the shared backend connection.
-    private static final java.util.Set<String> UTF8_FAMILY_CHARSETS = java.util.Set.of("utf8mb4", "utf8mb3", "utf8");
-
-    private static boolean handleSetNames(String sql) {
-        java.util.regex.Matcher m = SET_NAMES.matcher(sql);
-        return m.matches() && UTF8_FAMILY_CHARSETS.contains(m.group(1).toLowerCase(java.util.Locale.ROOT));
-    }
-
-    // "SET [SESSION|GLOBAL] TRANSACTION ISOLATION LEVEL ..." -- MySQL and Postgres share the
-    // exact same four standard isolation level names, so no value translation is needed, just the
-    // statement shape. Real gap: previously silently swallowed like every other SET, so an app
-    // relying on a non-default isolation level (e.g. READ COMMITTED, common for apps ported from
-    // Postgres/Oracle conventions) silently ran at whatever level the backend connection happened
-    // to already be in.
-    private static final java.util.regex.Pattern SET_ISOLATION_LEVEL = java.util.regex.Pattern.compile(
-            "^\\s*set\\s+(?:session\\s+|global\\s+)?transaction\\s+isolation\\s+level\\s+"
-                    + "(READ\\s+UNCOMMITTED|READ\\s+COMMITTED|REPEATABLE\\s+READ|SERIALIZABLE)\\s*$",
-            java.util.regex.Pattern.CASE_INSENSITIVE);
-
-    private static boolean handleSetIsolationLevel(com.sayonora.warp.core.SessionConnectionLease lease, String sql)
-            throws SQLException {
-        java.util.regex.Matcher m = SET_ISOLATION_LEVEL.matcher(sql);
-        if (!m.matches()) {
-            return false;
-        }
-        String statement = "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
-                + m.group(1).toUpperCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
-        if (lease.inTransaction()) {
-            lease.pinSessionState("SET TRANSACTION ISOLATION LEVEL inside a transaction");
-        }
-        try (java.sql.Statement stmt = lease.acquire().createStatement()) {
-            stmt.execute(statement);
-        }
-        if (!lease.inTransaction()) {
-            lease.recordSetting("default_transaction_isolation", statement); // replayed, not pinned
-        }
-        return true;
     }
 
     private void executeQuery(OutputStream out, MySqlPacket packets, String sql, List<Object> bindParams)
@@ -837,45 +878,30 @@ public final class MySqlWireSessionHandler implements Runnable {
      * every column is declared/encoded as VAR_STRING either way. */
     private void executeQuery(OutputStream out, MySqlPacket packets, String sql, List<Object> bindParams,
             boolean binaryResult) throws IOException {
-        if (!options.mywireNativeBackend()) {
-            try {
-                if (handleTransactionControl(sql)) {
-                    packets.writePayload(out, MySqlMessages.okPacket(0));
-                    return;
-                }
-            } catch (SQLException e) {
-                String state = sqlState(e);
-                // a vendor code is already MySQL's own (Warp raised it); the Postgres driver never sets one
-                int number = e.getErrorCode() > 0 ? e.getErrorCode()
-                        : SqlStateErrorMapper.toMySqlError(state, e.getMessage());
-                packets.writePayload(out, MySqlMessages.errPacket(number, state,
-                        e.getMessage() == null ? "backend error" : e.getMessage()));
+        if (!options.mywireNativeBackend() && MySqlSetQuery.startsWithSet(sql)) {
+            handleSet(out, packets, sql, bindParams);
+            return;
+        }
+        try {
+            com.sayonora.warp.core.NativeBackendSession.Ran transaction =
+                    onNativeBackend() ? MySqlNativeTransactions.transactionStatement(sql) : null;
+            if (transaction != null) {
+                nativeSession.runAsWritten(sql, transaction);
+                packets.writePayload(out, MySqlMessages.okPacket(0));
                 return;
             }
+            if (!onNativeBackend() && handleTransactionControl(sql)) {
+                packets.writePayload(out, MySqlMessages.okPacket(0));
+                return;
+            }
+        } catch (SQLException e) {
+            writeError(out, packets, e);
+            closeIfTransactionLost();
+            return;
         }
         java.util.regex.Matcher use = USE_DATABASE.matcher(sql);
         if (use.matches() && !options.mywireNativeBackend()) {
             switchDatabase(out, packets, use.group(1));
-            return;
-        }
-        if (!options.mywireNativeBackend() && route.permitsDefault()) {
-            try {
-                if (handleSetTimeZone(lease, sql)
-                        || handleSetNames(sql)
-                        || handleSetIsolationLevel(lease, sql)) {
-                    lease.releaseIfIdle();
-                    packets.writePayload(out, MySqlMessages.okPacket(0));
-                    return;
-                }
-            } catch (SQLException e) {
-                String state = sqlState(e);
-                packets.writePayload(out, MySqlMessages.errPacket(SqlStateErrorMapper.toMySqlError(state, e.getMessage()),
-                        state, e.getMessage() == null ? "backend error" : e.getMessage()));
-                return;
-            }
-        }
-        if (!options.mywireNativeBackend() && SET_STATEMENT.matcher(sql).find()) {
-            packets.writePayload(out, MySqlMessages.okPacket(0));
             return;
         }
         if (!options.mywireNativeBackend() && MySqlSessionVariableQuery.matches(sql)) {
@@ -922,11 +948,7 @@ public final class MySqlWireSessionHandler implements Runnable {
                     // registered at once (a real bug, found live) -- so that one case pins
                     // targetBackend explicitly to its own reserved dual-port name instead of
                     // relying on the fallback at all.
-                    if (options.mywireNativeViaDualPort()) {
-                        statement = statement.withRouting(statement.workloadClass(),
-                                com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DUAL_PORT_NAME);
-                    }
-                    result = pipeline.execute(statement);
+                    result = executeNative(nativeStatement(sql, bindParams), sql);
                 } else {
                     // The connection comes from this session's lease (bound to terminalExecutor): borrowed by
                     // the executor at the moment the statement really needs the backend, kept while the
@@ -977,16 +999,49 @@ public final class MySqlWireSessionHandler implements Runnable {
                 packets.writePayload(out, MySqlMessages.okPacket(result.updateCount(), result.generatedKey()));
             }
         } catch (SQLException e) {
-            String state = sqlState(e);
-            int nativeError = SqlStateErrorMapper.toMySqlError(state, e.getMessage());
-            failedStatementLog.record(SourceDialect.MYSQL, sql,
-                    FailedStatementLog.FailureType.BACKEND_ERROR, e.getSQLState(), nativeError, e.getMessage());
-            // The client sees real MySQL error text ("Table 'x' doesn't exist", etc.) when a
-            // dialect-native template exists for this SQLSTATE -- the audit log line above still
-            // records Postgres's own raw message.
-            String clientMessage = e.getMessage() == null ? "backend error"
-                    : DialectErrorMessages.render(SourceDialect.MYSQL, state, e.getMessage());
-            packets.writePayload(out, MySqlMessages.errPacket(nativeError, state, clientMessage));
+            writeError(out, packets, sql, e);
+        }
+    }
+
+    private void writeError(OutputStream out, MySqlPacket packets, String sql, SQLException e) throws IOException {
+        String state = sqlState(e);
+        int nativeError = SqlStateErrorMapper.toMySqlError(state, e.getMessage());
+        failedStatementLog.record(SourceDialect.MYSQL, sql,
+                FailedStatementLog.FailureType.BACKEND_ERROR, e.getSQLState(), nativeError, e.getMessage());
+        // The client sees real MySQL error text ("Table 'x' doesn't exist", etc.) when a
+        // dialect-native template exists for this SQLSTATE -- the audit log line above still
+        // records Postgres's own raw message.
+        String clientMessage = e.getMessage() == null ? "backend error"
+                : DialectErrorMessages.render(SourceDialect.MYSQL, state, e.getMessage());
+        packets.writePayload(out, MySqlMessages.errPacket(nativeError, state, clientMessage));
+        closeIfTransactionLost();
+    }
+
+    private ExecutionResult executeNative(Statement statement, String sql) throws SQLException {
+        if (!onNativeBackend()) {
+            ensurePhysicalTransaction(sql);
+            return pipeline.execute(statement);
+        }
+        nativeSession.before(sql, false);
+        if (MySqlNativeTransactions.setsTransactionCharacteristics(sql)) {
+            nativeSession.keepForSession("SET TRANSACTION characteristics");
+        }
+        ExecutionResult result;
+        try {
+            result = pipeline.execute(statement);
+        } catch (SQLException | RuntimeException e) {
+            nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.FAILED, e);
+            throw e;
+        }
+        nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.STATEMENT);
+        return result;
+    }
+
+    /** The backend connection died with the client's transaction on it: carrying on would run the rest of that
+     * transaction in autocommit, so the client's connection goes too, as it would without a proxy. */
+    private void closeIfTransactionLost() throws IOException {
+        if (nativeSession != null && nativeSession.lost()) {
+            activeSocket.close();
         }
     }
 

@@ -166,53 +166,171 @@ CIDR blocks, or literal hostnames (docker-compose service names, internal DNS).
 
 ### 3.3 SQL Firewall
 
-Runs as its own pipeline stage (`FirewallStage`), first in line — every statement on every
-frontend is checked before routing, translation, or execution. Rules live in a real,
-DBA-managed Postgres table, **not** an env var or app config file, so a DBA can change policy
-with an `UPDATE`/`INSERT` statement and see it apply in milliseconds, no Warp redeploy.
+Runs as its own pipeline stage (`FirewallStage`), first in line: a SQL statement that goes through the
+pipeline is checked before routing, translation, or execution. Relay and native passthrough forward bytes
+without it (§8.1). Rules live in a DBA-managed Postgres table, **not** an env var or app config file, so a
+DBA can change policy with an `UPDATE`/`INSERT` and see it apply without a Warp redeploy.
 
 ```mermaid
 %%{init: {'theme':'base', 'themeVariables': {'primaryColor':'#f0e9f7','primaryTextColor':'#2c1f3d','primaryBorderColor':'#7c5aa6','lineColor':'#7c5aa6','secondaryColor':'#fde9e4','secondaryTextColor':'#2c1f3d','tertiaryColor':'#e2f3ef','tertiaryTextColor':'#2c1f3d','noteBkgColor':'#fde9e4','noteTextColor':'#2c1f3d','noteBorderColor':'#d97a5f','fontSize':'18px','fontFamily':'-apple-system, Helvetica, Arial, sans-serif'}}}%%
 flowchart LR
-    Stmt["Incoming statement\n(any protocol)"] --> Match["Match rules in\npriority order"]
-    Match -->|first ALLOW match| Pass["Forwarded to\nRouterStage"]
-    Match -->|first DENY match| Block["Rejected —\nprotocol-native error\nreturned to client"]
-    Match -->|no rule matches| Default["Fail open or closed\n(deployment choice)"]
+    Stmt["Incoming statement"] --> Match["For each command in it:\nrules in priority order"]
+    Match -->|first match is allow,\nor no match| Pass["All commands passed:\nforwarded"]
+    Match -->|first match is deny| Block["Whole statement rejected,\nprotocol-native error"]
     DBA["DBA: INSERT/UPDATE\nwarp_firewall_rules"] -.LISTEN/NOTIFY,\nno restart.-> Match
 ```
 
-**Table schema** (`warp_firewall_rules`, auto-created, own `LISTEN/NOTIFY` trigger):
+**Table schema** (`warp_firewall_rules`, auto-created, own `LISTEN/NOTIFY` trigger). A rule matches when
+every condition it sets matches; a condition left `NULL` matches anything.
 
 | column | meaning |
 |---|---|
 | `id` | primary key |
-| `priority` | lower evaluates first; first matching rule wins |
-| `action` | `ALLOW` or `DENY` |
-| `statement_type` | `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `DDL` / `*` (any) |
-| `table_pattern` | glob against the target table, schema-qualification optional (`orders` matches both `orders` and `public.orders`) |
-| `sql_pattern` | optional raw regex escape hatch — matched against the full SQL text when a table-level rule isn't expressive enough |
+| `priority` | lower evaluates first; the first rule that matches a command decides it |
+| `action` | `allow` or `deny`, in lower case (the table rejects anything else) |
+| `statement_type` | which command; see below |
+| `table_pattern` | which tables; see below |
+| `sql_pattern` | Java regular expression, case-insensitive, found anywhere in the statement; see below |
 | `enabled` | boolean — disable a rule without deleting it |
-| `description` | free text, shows up in denial logs |
+| `description` | free text; written to the log and included in the error the client gets |
+
+**`statement_type`** is compared with the keyword a command starts with, ignoring case:
+
+| value | matches |
+|---|---|
+| `NULL`, empty, `*`, `ANY` | everything |
+| a command keyword: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `GRANT`, `COPY`, `CALL`, `SET`, ... | a command starting with that word. `SELECT` also matches `TABLE t` |
+| `DDL` | `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `COMMENT` |
+| `WITH` | in a deny rule, any command with a `WITH` clause in front; in an allow rule, only `WITH ... SELECT` |
+
+- The keyword is the command, not everything it does. An upsert (`ON CONFLICT DO UPDATE`,
+  `ON DUPLICATE KEY UPDATE`) is an `INSERT`, `MERGE` is `MERGE` whatever its branches do, and
+  `CREATE TABLE a AS SELECT ...` is `CREATE`. `EXEC` and `EXECUTE` are two different keywords.
+  To close a table to every command, use `table_pattern` with no `statement_type`.
+- What stands in front of a command does not change it: comments, parentheses, the JDBC `{call ...}`
+  escape, a `WITH` clause (`WITH ... DELETE` is a `DELETE`).
+- A statement can perform several commands, and each is checked on its own: a data-modifying common
+  table expression (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), `EXPLAIN ANALYZE <statement>`
+  (both `EXPLAIN` and the statement, which really runs; a plain `EXPLAIN` is only `EXPLAIN`), and
+  `PREPARE p AS <statement>`. The statement is refused if any of them is.
+- SQL Server needs no `;` between the statements of a batch, so there `INSERT`, `UPDATE`, `DELETE`,
+  `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `EXEC`, `EXECUTE`, `GRANT`, `REVOKE`, `DENY`,
+  `BACKUP`, `RESTORE`, `SHUTDOWN`, `KILL` and `DBCC` count as commands wherever in the batch they stand.
+
+**`table_pattern`** is a glob (`*` stands for any characters), ignoring case, compared with each table the
+statement names: after `FROM` and `JOIN` (comma lists included), as the target of `INSERT`, `REPLACE`,
+`UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` or `COPY`, in `USING` of `MERGE`/`DELETE`, and after `INTO` and
+`TABLE`. Quotes, brackets, backticks and comments around a name make no difference.
+
+- In a **deny** rule `orders` also matches `public.orders` and `shop.dbo.orders`. In an **allow** rule it
+  matches only the unqualified name; write `public.orders` to allow that and `orders`, no other schema's.
+- A rule matches a statement if **any** table in it matches. An allow rule therefore also lets through the
+  other tables of a statement that names one it matches: put deny rules for closed tables above it.
+- `*` still needs a table to be named. For a rule that covers every statement, leave `table_pattern` `NULL`.
+- Not seen as table names: the object of `GRANT`/`REVOKE ... ON` written without the word `TABLE`, of
+  `CREATE INDEX ... ON`, views and indexes in `DROP`/`ALTER`, and tables reached through a view, synonym or
+  routine. Use database privileges for those.
+- A deny rule also reads the text after `FROM`, `JOIN`, `TABLE`, `INTO` or a leading `UPDATE` as it
+  stands, comments and string literals included, so it can refuse a statement that only mentions the table.
+
+**`sql_pattern`** is matched against the statement with every comment replaced by one space, so
+`DROP/* x */TABLE t` matches `DROP\s+TABLE`. String literals are part of the text. A deny rule is also
+matched against the text as sent, comments included; an allow rule never is.
+
+**Comments follow the client's dialect:**
+
+| front end | read as comments | notes |
+|---|---|---|
+| Postgres | `--`, `/* */` (nested) | dollar quotes and `E'...'` strings are strings |
+| MySQL | `#`, `--` followed by a space, `/* */` | the inside of `/*! */` and `/*M! */` is code, version number or not |
+| Oracle | `--`, `/* */` | `q'[...]'` strings are strings |
+| SQL Server | `--`, `/* */` (nested) | `[...]` is a name |
+
+Where the database might read the same text differently (a version-gated `/*!` comment it skips, `--`
+without a space on a translated backend, backslash escapes switched on or off, a comment ended by a bare
+carriage return), Warp judges each reading: a deny in any of them refuses the statement, and an allow has
+to hold in all of them.
+
+**Stacked queries** are refused with or without rules: a `;` followed by `SELECT`, `INSERT`, `UPDATE`,
+`DELETE`, `DROP`, `ALTER`, `CREATE`, `GRANT` or `EXEC`, with or without comments between. The text is also
+checked as sent, so `';delete'` inside a string or comment is refused too.
+
+**Default.** A command that no rule matches is allowed. For default-deny, end the list with a `deny` rule
+that has no `statement_type`, `table_pattern` or `sql_pattern`; it applies to `SET` and other housekeeping
+statements a driver sends too, so allow above it what yours needs. A `sql_pattern` that is not a valid
+regular expression keeps the whole table from loading, so check one before inserting it. If the rules
+cannot be read at startup (for that reason, or because the table is unreachable), Warp logs a warning and
+starts with **no rules**.
+
+**What the firewall cannot judge:** SQL held in a string for the database to run (`EXEC('...')` is an
+`EXEC` and MySQL's `PREPARE ... FROM '...'` a `PREPARE`, whatever the string says); what a procedure,
+function or trigger does; a second `SELECT` in a SQL Server batch written without `;`; Postgres `U&"..."`
+escaped names. It is a guard in front of the database, not a replacement for `GRANT`s and row-level
+security.
 
 **Example policy:**
 
-| priority | action | statement_type | table_pattern | description |
-|---|---|---|---|---|
-| 10 | DENY | DELETE | `*orders*` | block bulk order deletes from any app |
-| 20 | DENY | `*` | `*pii_*` | block all access (read or write) to PII-prefixed tables |
-| 30 | DENY | `*` | `*` *(sql_pattern: `(?i)DROP\s+TABLE`)* | block DDL drops regardless of table name |
-| 100 | ALLOW | `*` | `*` | default allow — everything not matched above |
+| priority | action | statement_type | table_pattern | sql_pattern | description |
+|---|---|---|---|---|---|
+| 10 | `deny` | `DELETE` | `*orders*` | | no order deletes from any app |
+| 20 | `deny` | | `*pii_*` | | no access of any kind to PII-prefixed tables |
+| 30 | `deny` | `DROP` | | | no drops |
+| 40 | `deny` | | | `\bpg_sleep\s*\(` | no sleeping queries |
 
-**Config surface** — configured, like every other feature, from **either**:
+```sql
+INSERT INTO warp_firewall_rules (priority, action, statement_type, table_pattern, description)
+VALUES (10, 'deny', 'DELETE', '*orders*', 'no order deletes from any app');
+```
 
-- a plain SQL `INSERT INTO warp_firewall_rules (...)` (the intended day-to-day DBA path —
-  no application deploy involved at all), or
-- the equivalent Postgres stored procedure Warp ships (wraps the same insert/update with
-  validation), for teams that prefer calling a procedure over hand-writing DML.
+Rules are edited with SQL on that table, or on the admin console's *SQL Firewall* page
+(`/api/firewall-rules`). The table's `NOTIFY` trigger pushes changes to every running Warp process, the
+same hot-reload mechanism as `warp_config`.
 
-Changes are pushed to every running Warp process instantly via the table's `NOTIFY`
-trigger — matches the same hot-reload mechanism used by `warp_config`, `ClientAcl`, and
-`TrustedBackendHosts`.
+#### 3.3.1 PL/SQL blocks (orawire): firewall and access control
+
+orawire runs a PL/SQL block itself, outside the pipeline's backend, and sends it exactly as the client
+wrote it. It asks the SQL firewall and access control first, and runs only the blocks they can judge:
+
+| orawire mode | Runs | Everything else |
+|---|---|---|
+| Bridge, or dual-exec with Oracle | A block holding **one call of an unqualified procedure**, with a parenthesised argument list and one bind variable per parameter: `BEGIN proc(:1, :2); END;` (JDBC `{call proc(?, ?)}`). Comments are allowed. At most one parameter may be `OUT`, and not a `REF CURSOR` | Refused with `ORA-01031`: other anonymous blocks, `DECLARE`, labels, a second statement, package- or schema-qualified calls, function calls, quoted names, `q'...'` literals, conditional compilation |
+| Emulate (Postgres) | With `pg_oracle` installed, a block holding **one call of a supported built-in** (`dbms_output.put_line`, `dbms_random.value`, …) with bind variables as its arguments | Refused: PL/SQL needs a real Oracle backend |
+| Relay | Not inspected: raw byte relay (§8.1.1) | — |
+
+A comment or a label in front does not make a block an ordinary statement; it is held to the same rules.
+Every execution is checked, re-executions of the same `CallableStatement` included.
+`BEGIN warp_invalidate(...); END;` is answered by Warp itself (§8.2.1).
+
+- **Firewall.** Rules apply to the block's text. To block a procedure, use `sql_pattern` (for example
+  `\bpurge_orders\b`): a call usually names no table, so a `table_pattern` rule only matches tables written
+  in the block (in a subquery argument, say). A refusal looks like that of any other statement, and
+  nothing is looked up or run on the backend for it.
+- **Access control.** A block cannot be rewritten, so where a row filter or a column mask would change the
+  statement it is refused with `ORA-01031` instead; whatever access control would reject is rejected too.
+- **What neither can see:** what a procedure does inside the database, as with `CALL` on any protocol.
+  Control that with the database's own `EXECUTE` grants and row-level security.
+- QoS admission control, workload capture, statement statistics and routing do not apply to PL/SQL calls.
+
+#### 3.3.2 Access control: which statements it covers
+
+Row filters and column grants (the access policy) run right after the firewall and read a statement the
+same way: comments, quoting and the client's dialect.
+
+- **Row filters** apply to a statement that reads a matching table, or updates or deletes its rows
+  (`UPDATE t`, and `DELETE t` without `FROM`, included). `filter_column = ?` is added to the statement's
+  `WHERE`, an existing condition being put in parentheses.
+- Where a `WHERE` cannot narrow it, the statement is refused (SQLSTATE `42501`): `MERGE`, `TRUNCATE`,
+  `TABLE t`, `COPY t TO`, a statement starting with `(`, a text holding more than one statement, or one
+  where the database's possible readings put the condition in different places.
+- **Column grants** apply to a statement that names a matching table and names the column outside comments.
+  `on_violation: mask` is refused for a statement that updates, deletes or merges, where a `NULL` in the
+  column's place would change what is written or which rows are removed.
+- `table_pattern` here is a regular expression matched against the name as written, so `^orders$` does not
+  match `public.orders`; write `(^|\.)orders$` for both.
+- **Limits of the rewrite:** the condition is added to the outer statement (in a `UNION`, to its last
+  branch only), so a filtered table that appears only in a subquery or an earlier branch is not narrowed;
+  `INSERT` and upserts are not filtered, and an `UPDATE` may write another value into `filter_column`. Where
+  that must be impossible, use the database's row-level security.
 
 ### 3.4 Authentication
 
@@ -404,10 +522,25 @@ with two real, separate JVM processes joining one real Ignite cluster: a plan/st
 process was immediately visible to the other.
 
 **Deliberately narrow scope, still**: a fresh Calcite connection per statement (no connection
-cache), no native RLS/VPD session pass-through for the federated connection (`AccessControlStage`'s
-own row-filter/column-mask SQL rewriting, run earlier in the pipeline, is the only enforcement),
-and a statement referencing more than 2 federated backends in one query falls straight through to
+cache), and a statement referencing more than 2 federated backends in one query falls straight through to
 scatter-gather's own broadcast-and-merge behavior, unfiltered.
+
+#### 4.3.1 Firewall and access control on federated queries
+
+A query federated across backends (`SchemaFederationStage` for schema rules, or schema auto-discovery for
+plain table names) is held to the same rules as any other statement, whether it comes from a wire client,
+`execute_sql` or `query_federated`:
+
+| Control | On a federated query |
+|---|---|
+| SQL firewall (§3.3) | Judges the statement as the client wrote it. A refused statement opens no federated connection |
+| Row filters and column masks | Rewrite the statement before it is federated. Where Calcite cannot run the result (a filter column present in more than one of the joined tables is ambiguous, say) the query fails with that error; it never runs without the rule |
+| Native row-level security (`WARP_ACCESS_NATIVE_RLS_DIALECTS`, Postgres and Oracle) | Each mounted backend of a named dialect gets the caller's session context. Such a query always takes the sequential path, not the parallel join engine, whose own connections carry no session context |
+| Workload capture | Records the statement |
+| QoS admission control, result cache, rollups, statement statistics, query repair | **Not applied**: these run after federation in the pipeline |
+
+A statement with bind parameters, whether the client's own or the one a row filter adds, is prepared by
+Calcite from its text, so the values stay parameters all the way to the backends.
 
 **Real, declarative per-table sharding (`WARP_TABLE_SHARDS`).** Everything above (`ShardRule`)
 needs a client to type a schema-qualifier prefix like `public.` in every query just to opt a
@@ -450,7 +583,10 @@ qualifier needed anywhere), and the router picks the real fastest path per state
   **Atomicity.** A write that runs on several shards (a broadcast UPDATE/DELETE or a split INSERT) gets one XA branch per shard and is prepared and
   committed with two-phase commit, using the same coordinator and durable recovery log as a client transaction, so either every shard applies it or none does,
   and a crash between prepare and commit is finished at the next start. Inside a client transaction the branches are the transaction's own and the client's
-  COMMIT or ROLLBACK decides all of them (the old refusal `ERR_SHARD_WRITE_IN_TRANSACTION` is gone). Where the shards cannot do two-phase commit
+  COMMIT or ROLLBACK decides all of them (the old refusal `ERR_SHARD_WRITE_IN_TRANSACTION` is gone). A write that fails
+  after some shards have already run it leaves the transaction able only to roll back. A shard that cannot start an XA
+  branch at all (SQL Server without the procedures) can be a client transaction's only routed backend: a write to that one
+  shard works, a write that needs a second one is refused (`ERR_XA_CANNOT_SPAN`). Where the shards cannot do two-phase commit
   (PostgreSQL with `max_prepared_transactions=0`, Oracle without the `DBA_2PC_PENDING`/`PENDING_TRANS$`/`DBMS_SYSTEM` grants, SQL Server without the `sqljdbc_xa`
   procedures) Warp falls back, with a one-time WARN per table, to **commit-last**: the statement runs on every shard in an open local transaction, every shard is
   rolled back if any rejects it, and the shards are then committed one after another. What remains is a failure while committing the second or a later shard,
@@ -462,7 +598,8 @@ qualifier needed anywhere), and the router picks the real fastest path per state
   ready, one added to a table), and the endpoint always reads live. Live-verified on Postgres only (setting 50 versus 0); the other engines' probes are unit-tested but not run against a real server. **Reads inside a write**: each shard sees only its own rows, so an `UPDATE`/`DELETE` that also reads another sharded table, or the
   same one twice (a join, `FROM`/`USING`, a subquery), is refused (`ERR_SHARD_WRITE_READS_SHARDED`); other tables are assumed to be present in full on every shard.
   Live-verified: Postgres and MySQL (2PC, with replicas and failovers), Oracle Free 23ai (2PC, grants applied); SQL Server 2022 on Linux has no XA support in a stock
-  container, so there the commit-last fallback was verified and client transactions that need XA were not. Shard groups are homogeneous, so mixed-engine shards
+  container, so there the commit-last fallback was verified. Client transactions over two shards on a SQL Server without
+  XA (Azure SQL Edge) are verified to be refused with nothing written (`BackendTransactionEnginesLiveTest`). Shard groups are homogeneous, so mixed-engine shards
   were not tested. An Oracle multi-row `VALUES` insert needs Oracle 23ai or newer (the table value constructor); Warp now retries it without generated-key
   retrieval, which that form does not allow. An `UPDATE` that assigns the shard key is refused
   (`ERR_SHARD_KEY_UPDATE`) because the row would have to move to another shard: delete it and insert it again. Before this, an unkeyed write went to the
@@ -584,8 +721,7 @@ Warp used to be Postgres-only end to end, by explicit design (`BackendRegistry`/
 are now real second/third/fourth backend engines** — not just something orawire's/mssqlwire's/
 mywire's own wire-protocol frontends decode against, but real `WARP_BACKENDS` targets Warp
 connects to, routes plain SQL to (read AND write), federates `JOIN`s against (§4.3), and
-coordinates real `XAResource`-based 2PC transactions with (Oracle and SQL Server; MySQL's own
-driver has no support for the 2PC path specifically — see below).
+coordinates real `XAResource`-based 2PC transactions with (SQL Server's not live-verified — see below).
 
 **`BackendDriverRegistry`** is the one place a real driver class gets chosen from a
 `BackendTarget`'s own `jdbcUrl` prefix — `ShardJoinExecutor`, `SchemaFederationStage`,
@@ -653,6 +789,13 @@ along the way — this project's own established discipline, not a claim taken o
   `DBA_2PC_PENDING`/`PENDING_TRANS$`/`DBMS_SYSTEM` before any schema can participate in a
   distributed transaction at all — undocumented anywhere in this project until now, worth calling
   out explicitly for anyone deploying this for real.
+- Those prerequisites are for a transaction that spans **two or more** routed backends. One that reaches a single routed
+  backend is committed in one phase, without a prepare, so it works on a Postgres left at
+  `max_prepared_transactions=0` (before this was fixed, every such transaction failed at `COMMIT`). A SQL Server that
+  cannot even start an XA branch (no `sqljdbc_xa` procedures) is held in an ordinary local transaction instead, and then
+  must be the transaction's only routed backend (before this was fixed, every routed transaction on it failed). Verified
+  on Postgres and MySQL (`BackendTransactionLiveTest`), and on Oracle Free 23 and Azure SQL Edge without XA
+  (`BackendTransactionEnginesLiveTest`).
 
 **MongoDB was attempted and reverted — a real, unresolved blocker, not started work.** MongoDB
 isn't JDBC/SQL at all, so the JDBC-based approach above doesn't apply; the real path tried was
@@ -2430,14 +2573,28 @@ backend, and `connectionRouting` (mode + routes).
 
 **Per-frontend notes.** `USE db` (mywire, mssqlwire) and `COM_INIT_DB` re-resolve the route; in native passthrough modes
 (`WARP_MYWIRE_BACKEND`, `WARP_MSSQLWIRE_BACKEND`) `USE` still runs on the real backend. orawire native relay mode
-(dual-exec Oracle authority) bypasses Warp's pipeline and is not routed. orawire multi-statement transactions on a
-non-default backend are autocommit per statement (same as rule-routed statements today), and each orawire statement
-still transiently borrows a connection to the default backend, so `default` must be reachable. mongowire: the `$db`
+(dual-exec Oracle authority) bypasses Warp's pipeline and is not routed. Each orawire statement still transiently
+borrows a connection to the default backend, so `default` must be reachable. mongowire: the `$db`
 also becomes the Postgres schema, so it must match `[A-Za-z0-9_]+` and not start with `pg_` (use an explicit route for
 backends named like `pg_east`); documents live on the routed backend, a set hashes them by `_id` across its Postgres
 members; only Postgres backends can host documents/graphs. boltwire: routes match on the database name only (no user
 is authenticated by Bolt); graph data lives on the routed Postgres. Session `SET`s are replayed only on the default
-backend's connection; on other backends each statement uses a fresh pooled connection.
+backend's connection; on other backends each statement outside a transaction uses a fresh pooled connection.
+
+**Transactions on routed backends** (connect-time routes, backend sets and router rules; pgwire, mywire, mssqlwire,
+orawire). A client's transaction covers the statements that leave the default backend too: Warp opens one XA branch per
+backend at the first statement that needs it, and the client's `COMMIT`/`ROLLBACK` (or disconnect, which rolls back) ends
+them all. One routed backend is committed in one phase; two or more need two-phase commit (§4.4). A backend that cannot
+start an XA branch (a SQL Server without the JDBC XA procedures, which a stock SQL Server on Linux and Azure SQL Edge are)
+gets an ordinary local transaction and has to be the only routed backend in it: the statement that would add another is
+refused (`ERR_XA_CANNOT_SPAN`), whichever of the two came first. The default backend's own connection is committed first
+and on its own, so a transaction that writes there **and** on a routed backend is not atomic across the two. These
+transaction connections are not pooled: Warp opens a new backend connection for every routed transaction. orawire opens the branch at the first statement of a transaction that is not a plain read (see
+`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`); DDL commits what is pending and runs outside the branch, as on Oracle; and, as on
+its default backend, a failed statement rolls the whole transaction back. Verified with each protocol's JDBC driver
+against backends reached by connect-time route and by schema router rule: MySQL and Postgres
+(`BackendTransactionLiveTest`), Oracle Free 23 and Azure SQL Edge (`BackendTransactionEnginesLiveTest`). Not run through a
+backend set of several members, against a full SQL Server, or against a SQL Server with XA installed.
 
 **Multiplexing (`WARP_MULTIPLEX_SESSIONS`).** The session lease only ever holds the *default* backend's connection; other
 backends always use per-statement pooled connections or the session's transaction map, so nothing is shared between
@@ -2635,7 +2792,63 @@ Each Bridge pool connects using that engine's own `WARP_ORACLE_*`/`WARP_MYSQL_*`
 host/port/database config and a single shared service-account credential (`_USER`/`_PASSWORD`),
 same as that frontend's Relay-mode backend config. Unlike Relay's 1-raw-socket-per-session relay,
 Bridge pools a small, bounded number of real JDBC connections shared across many client sessions —
-many-to-few, the same shape each frontend's own Emulate-mode Postgres pool already uses.
+many-to-few, the same shape each frontend's own Emulate-mode Postgres pool already uses. In mywire and
+mssqlwire the statements themselves run on the backend's ordinary pool (`WARP_POOL_MAX_SIZE`); the dedicated
+bridge pool of the table serves mywire's prepare-time metadata lookup and MCP.
+
+**Transactions in mywire and mssqlwire Bridge.** The client's transaction statements reach the backend as written,
+and Warp keeps the session on one backend connection for as long as the backend reports an open transaction or
+autocommit off (MySQL: the server status flags; SQL Server: `@@TRANCOUNT` and `IMPLICIT_TRANSACTIONS`), then returns
+it to the pool. So `COMMIT AND CHAIN`, savepoints, implicit commits by DDL and nested `BEGIN TRAN` mean what they mean
+on the backend. An isolation level the session sets keeps its connection until disconnect, which discards it. If the
+backend connection dies with a transaction on it, Warp closes the client's connection. A held connection counts
+against `WARP_POOL_MAX_SIZE`, so size that for concurrent open transactions. A batch that opens a transaction and also does other things (`BEGIN TRAN; INSERT ...`) is
+rejected by Warp's firewall as a stacked query; send the `BEGIN TRAN` on its own. (With stacked queries allowed it would
+go to SQL Server as one prepared batch, which can be expected to raise error 266; not run.) TDS transaction-manager
+requests (.NET's `SqlConnection.BeginTransaction`) are not supported. Verified with Connector/J against MySQL
+(`BackendTransactionLiveTest`) and with mssql-jdbc against Azure SQL Edge (`BackendTransactionEnginesLiveTest`), not
+against a full SQL Server. The same test covers `COMMIT` and `ROLLBACK` through orawire Bridge on Oracle Free 23.
+
+**Session state in mywire and mssqlwire Bridge.** A statement that leaves something on its backend connection makes
+the session keep that connection until the client disconnects, and Warp then discards the connection instead of
+returning it to the pool. The state is there for the client's later statements, and no other session gets it.
+
+| | What keeps the connection |
+|---|---|
+| mywire | `USE` (also the `COM_INIT_DB` command the `mysql` command line sends for it), user variables (`SET @x`, `:=`, `INTO @x`), session variables (`SET sql_mode`, `time_zone`, ...), temporary tables, `LOCK TABLES` and `FLUSH ... WITH READ LOCK`, `GET_LOCK`, SQL `PREPARE`, `HANDLER ... OPEN`, and whatever MySQL's session state tracking reports, such as a procedure, function or trigger that sets a variable or creates a temporary table |
+| mssqlwire | `SET` session options, `USE`, `#temp` tables and procedures, global cursors, `sp_set_session_context`, `sp_getapplock`, `sp_setapprole`, `EXECUTE AS`, `OPEN ... KEY`, `DBCC TRACEON` |
+
+* **A `SET` or `USE` that changes nothing keeps nothing** (mywire; on mssqlwire only a lone `USE`). Warp reads the
+  values before and after, at the cost of two queries, so the settings drivers send when they connect
+  (`SET character_set_results = NULL`, `SET NAMES utf8mb4`) and a `USE` of the current database do not use up a
+  connection. A `NULL` and a `utf8mb4` `character_set_results` count as the same, as Warp reads results as Unicode
+  either way. This applies to character set, `sql_mode`, time zone, timeout and similar variables set to plain values.
+* **`LAST_INSERT_ID()` does not keep a connection.** Warp carries the value with the session: it reads it when a
+  connection that generated one goes back to the pool and puts it on the next one before a statement that mentions
+  `LAST_INSERT_ID()` or `@@identity`, or a `CALL`.
+* **Size the pool for it.** Each such session holds one of the backend pool's `WARP_POOL_MAX_SIZE` connections for as
+  long as it stays connected. A driver or ORM that changes a setting when it connects (a non-default `sql_mode`, say, or
+  any `SET` option on SQL Server) therefore needs one backend connection per client connection.
+* **The result cache** neither answers such a session nor is filled by it (bypass reason `session_state`): the same SQL
+  can mean something else there. Setting only transaction characteristics does not have this effect.
+* **The state cannot move.** If the connection is lost, or Warp drains the pool at a failover or switchover, Warp closes
+  the client's connection; the client reconnects and sets its state up again.
+* **SQL Server specifics.** A SQL batch that sets such state is sent as a plain batch, because a prepared one runs in
+  `sp_executesql`, which takes `SET`, `USE` and `#temp` tables back when it returns. In a parameterized call the same
+  happens on a real server, so what SQL Server takes back keeps nothing. The TDS reset-connection flag, which a
+  client's own pool sets when it reuses a connection, drops the kept connection (unless it asks for the transaction to
+  survive and one is open). `SET FMTONLY`, `NOEXEC`, `PARSEONLY` and `SHOWPLAN_*` are not treated as state and are sent
+  as before, so do not rely on them across batches.
+* **Limits.** State is recognised from the statement's text and, on MySQL only, from what the server reports; on SQL
+  Server, state a stored procedure leaves behind is not seen. A statement that a connect-time route or a router rule
+  sends to another backend leaves its state on that backend's pooled connections. mywire ignores the database named at
+  login (sessions start in `WARP_MYSQL_DATABASE`). `ROW_COUNT()`, `FOUND_ROWS()`, `SHOW WARNINGS` and SQL Server's
+  `@@IDENTITY` are reliable only while the session holds a connection. A function or trigger that reads
+  `LAST_INSERT_ID()` without the statement mentioning it may see another session's value.
+
+Verified against MySQL with Connector/J (`BridgeSessionStateLiveTest`). The SQL Server side has **not** been run against
+a real SQL Server: `MssqlNativeSessionStateTest` checks what Warp sends and when it keeps or drops a connection, with a
+stand-in driver.
 
 Bridge mode's client-facing login is always a SEPARATE credential from its backend pool's: the
 client authenticates against Warp's own `CredentialStore` (`WARP_AUTH_USER`/`WARP_AUTH_PASSWORD`,
@@ -2664,15 +2877,12 @@ flag, so with autocommit on the Postgres session stays in a transaction until a 
 | Emulate (`jdbc`, default) | Yes | Yes — many clients share `WARP_POOL_MAX_SIZE` Postgres connections | Yes — source SQL rewritten to Postgres dialect |
 | **Bridge** | **Yes** — real protocol parse feeds the same pipeline Emulate uses | **Yes, many-to-few** — a dedicated bounded pool of real backend connections (table above) | **No — pass-through**: verbatim source-dialect SQL reaches the real engine unmodified |
 
-Bridge mode's session-state handling and its one known gap: a pooled connection is reset on
+orawire Bridge's session-state handling and its known gap: a pooled connection is reset on
 checkout/return (any open transaction rolled back, any open statement/cursor closed) before it can
-reach a different client session, but engine-specific session state is **not** reset in this slice:
-orawire's Oracle pool resets `DBMS_SESSION` package-variable state (ALTER SESSION settings, temp
-table contents, and NLS settings still are not); mywire's/mssqlwire's pools reset neither MySQL
-session variables/temp tables nor SQL Server `SET` options/temp tables — see each Bridge
-implementation's own class javadoc (and orawire's own `NOTES.md`, checked in alongside
-`orawire.backend.OracleBridgePool`) for the full list and the credential-sharing tradeoff this
-implies. `CacheStage`/`PrimaryKeyCatalog` (the distributed
+reach a different client session, and `DBMS_SESSION` package-variable state is reset, but `ALTER
+SESSION` settings, temp table contents and NLS settings are **not** — see
+`orawire.backend.OracleBridgePool`'s class javadoc (and the `NOTES.md` checked in alongside it) for
+the full list and the credential-sharing tradeoff this implies. `CacheStage`/`PrimaryKeyCatalog` (the distributed
 row-cache/rollup stages, built against dynamowire's/mongowire's own fixed Postgres physical table
 shapes) are not Oracle-SQL-shaped and so do not cleanly generalize to Bridge's arbitrary,
 untranslated Oracle SQL; in practice their regex-matched physical shapes essentially never match
@@ -2803,19 +3013,20 @@ are identical — see the note after the table) so it gets a single row.
 |---|---|---|---|---|---|---|---|---|
 | pgwire | Emulate (only mode) | Yes | Yes — many-to-few, `WARP_POOL_MAX_SIZE` | N/A — no dialect gap to bridge (Postgres→Postgres) | N/A | N/A | Warp `CredentialStore` (`WARP_AUTH_USER`/`_PASSWORD`) | 0.44ms |
 | orawire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real Oracle's own session, untouched by Warp) | Client's real O5LOGON credentials, verified by real Oracle | 0.36ms |
-| orawire | Bridge | Yes | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
-| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
+| orawire | Bridge | Yes (PL/SQL: single calls only, firewall and access control but no QoS, §3.3.1) | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
+| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) when the block is exactly that one call, subject to the firewall and access control (§3.3.1) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
 | mywire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real MySQL's own session, untouched by Warp) | Client's real MySQL credentials, verified by real MySQL | 0.31ms |
-| mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | None — session variables and temp tables are **not** reset (disclosed gap, same shape as orawire's pre-package-variable-fix state) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
+| mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | Not reset: a session that leaves state keeps its connection, which is discarded when it disconnects (§8.1.2) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
 | mywire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — MySQL SQL → Postgres | Yes — `pg_mysql`: `LAST_INSERT_ID()`/`GROUP_CONCAT()`/`DATE_FORMAT()` and friends work via unqualified-name resolution when present; `SHOW COLUMNS`/`DESCRIBE`/`SHOW INDEX`/`SHOW VARIABLES`/`SHOW CREATE TABLE` refuse cleanly when absent (no plain-Postgres equivalent exists, §8.1.4) | N/A | Warp `CredentialStore` | 0.50ms |
 | mssqlwire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real SQL Server's own session, untouched by Warp) | Client's real SQL Server credentials, verified by real SQL Server | 0.44ms |
-| mssqlwire | Bridge | Yes | Yes, many-to-few — `MssqlBridgePool` | No — verbatim T-SQL | N/A | None — `SET` options and temp tables (`#temp`) are **not** reset (disclosed gap) | Warp `CredentialStore` vs. the pool's own shared `WARP_MSSQL_USER`/`_PASSWORD` | 0.61ms |
+| mssqlwire | Bridge | Yes | Yes, many-to-few — `MssqlBridgePool` | No — verbatim T-SQL | N/A | Not reset: a session that leaves state keeps its connection, which is discarded when it disconnects (§8.1.2; not run against a real SQL Server) | Warp `CredentialStore` vs. the pool's own shared `WARP_MSSQL_USER`/`_PASSWORD` | 0.61ms |
 | mssqlwire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — T-SQL → Postgres | Yes — `pg_sqlserver`: `CHARINDEX`/`LEN`/`IIF`/`REPLICATE` and friends work when present; `@@IDENTITY` degrades to plain Postgres's own `lastval()` when absent, with **no loss of correctness** (§8.1.4) | N/A | Warp `CredentialStore` | 0.44ms |
 
 **Reading this table alongside the detailed sections**: Relay is the cheapest and most transparent
 (real backend, real session, zero Warp-side translation risk) but gets none of the shared
-pipeline's protections. Bridge adds full pipeline coverage at the cost of the highest latency and a
-real, disclosed session-state-reset gap per engine. Emulate is the only mode that needs Shim at all,
+pipeline's protections. Bridge adds full pipeline coverage at the cost of the highest latency, and
+session state to look after: orawire has a disclosed reset gap, mywire and mssqlwire give a session
+that leaves state a connection of its own. Emulate is the only mode that needs Shim at all,
 and is now uniformly gap-checked (§8.1.4) so it degrades — never silently breaks — when Shim isn't
 installed, which matters most for managed Postgres targets (Supabase, RDS, Cloud SQL, Azure
 Database for PostgreSQL) that can't have a Shim extension installed in the first place.
@@ -2899,7 +3110,8 @@ after the table below for what actually protects against staleness in that case.
   transaction bypass the cache (reason `in_transaction`) and never store anything, so a transaction's
   own uncommitted rows are never handed to another session; `WARP_CACHE_READS_IN_TRANSACTIONS=true`
   lets them be *answered* from the cache (never stored). A session that has written a table and not
-  committed reads that table from the backend (reason `pending_write`). orawire follows
+  committed reads that table from the backend (reason `pending_write`). A mywire or mssqlwire Bridge session whose
+  connection carries state of its own (§8.1.2) bypasses the cache altogether (reason `session_state`). orawire follows
   Oracle's model: every session is in an implicit transaction, ended by the client's commit flag, a
   commit or rollback call, or a `COMMIT` or `ROLLBACK` statement.
 - **Prepared and in-doubt transactions.** `COMMIT PREPARED` (Postgres) and `COMMIT FORCE` (Oracle)
@@ -2981,7 +3193,8 @@ WARP_CACHE_PROCEDURE_TABLES="close_month=invoices,ledger; billing.recalc=order_t
 
 - Applies to `CALL`/`EXEC`, to a block made only of listed calls (`BEGIN a; b(:1); END;`), and to a
   listed function appearing as `name(...)` anywhere in another statement. A block or batch containing
-  anything else still invalidates everything.
+  anything else still invalidates everything. (orawire itself runs only a PL/SQL block that holds a
+  single call, §3.3.1.)
 - A name without a schema matches in any schema; the more specific entry wins.
 - A function written without parentheses (Oracle allows `SELECT my_fn FROM dual`) is not recognised; use
   the comment hint for that statement.
@@ -2996,10 +3209,14 @@ Postgres backend with each protocol's real JDBC driver, `CacheDeclaredInvalidati
 **not** yet been run against real MySQL, SQL Server or Oracle backends, and Relay mode bypasses them
 along with the rest of the cache.
 
-**Known transaction issue on mywire, mssqlwire and orawire** (not cache-specific): with autocommit off,
-a `SELECT` that calls a writing function — and on SQL Server an `EXEC` — issued before any other write
-of the transaction is committed immediately, so a later `ROLLBACK` does not undo it. The cache is
-invalidated to match. pgwire is not affected.
+**A writing function and `ROLLBACK`** (not cache-specific): on pgwire, mywire and mssqlwire, `ROLLBACK`
+undoes what a function called from a `SELECT` (or a SQL Server `EXEC`) wrote, also when that call is the
+first thing the transaction does (limits under *Connection multiplexing*; verified against a Postgres
+backend, `FunctionWriteTransactionLiveTest`, and against routed MySQL and Postgres backends and mywire Bridge on
+MySQL, `BackendTransactionLiveTest`; for a writing procedure, mssqlwire Bridge on Azure SQL Edge,
+`BackendTransactionEnginesLiveTest`). **orawire does not by default:** with autocommit off, such a
+`SELECT` issued before any other write of the transaction is committed immediately. See
+`WARP_ORAWIRE_HOLD_FUNCTION_WRITES` under *Connection multiplexing*.
 
 **`RowCache`** (`cluster/RowCache.java`) is one Ignite cache instance shared by dynamowire, mongowire,
 and `CacheStage`'s SQL fast path — not three separate caches. Keyed by physical table name + PK +
@@ -3216,19 +3433,78 @@ backend connection for its whole life: Warp borrows one **when a statement or tr
 (after the firewall, QoS and cache stages, so a cache hit or a rejected statement never borrows) and returns it
 **as soon as the response is computed**, unless the session holds state that lives on that one physical
 connection. Hundreds of mostly-idle clients then share `WARP_POOL_MAX_SIZE=10` connections. The HTTP frontends (including pubsubwire, which never holds a connection across a long poll, a StreamingPull stream, a push request or an idle wait -- every poll, ack, publish and lease is one short borrow; the streams share one pump per subscription -- and gcswire, whose uploads borrow a connection per data chunk and never hold one while a client trickles a body, and the awswire services -- SNS, Kinesis, Secrets Manager, SSM, KMS, STS -- which borrow one pooled connection per short statement or transaction, never across an outbound SNS delivery, a SubscribeToShard stream or a KMS call, and never nest a second borrow inside a transaction) and
-gRPC already borrowed per request; native-proxy modes (orawire `NativeSessionRelay`, mywire/mssqlwire native
-backend) are a byte relay or a dedicated connection and are unchanged.
+gRPC already borrowed per request; the Relay modes are a byte relay on a dedicated connection and are unchanged;
+mywire/mssqlwire Bridge borrows per statement and holds the connection for the length of a transaction, or, once the
+session leaves state on it, until the client disconnects (§8.1.2).
 
 **What pins a session** (it keeps its connection until the state is gone):
 
 | Trigger | pgwire | mywire | mssqlwire | orawire | boltwire | Released when |
 |---|---|---|---|---|---|---|
-| Open transaction: `BEGIN`/`START TRANSACTION`, JDBC/driver autocommit=false | `BEGIN` | `START TRANSACTION`/`BEGIN`; with `SET autocommit=0` from the first statement that is not a plain read | `BEGIN TRAN`; with `SET IMPLICIT_TRANSACTIONS ON` from the first statement that is not a plain read | Oracle's implicit transaction: from an uncommitted write (a plain `SELECT` runs in autocommit mode and does not pin) | Bolt `BEGIN` (explicit transaction) | `COMMIT`/`ROLLBACK` (or disconnect: rolled back) |
+| Open transaction: `BEGIN`/`START TRANSACTION`, JDBC/driver autocommit=false | `BEGIN` | `START TRANSACTION`/`BEGIN`; with `SET autocommit=0` from the first statement that is not a plain read (below) | `BEGIN TRAN`; with `SET IMPLICIT_TRANSACTIONS ON` from the first statement that is not a plain read (below) | Oracle's implicit transaction: from an uncommitted write (a plain `SELECT` runs in autocommit mode and does not pin; see `WARP_ORAWIRE_HOLD_FUNCTION_WRITES` below) | Bolt `BEGIN` (explicit transaction) | `COMMIT`/`ROLLBACK` (or disconnect: rolled back) |
 | SQL-level cursor | `DECLARE ... CURSOR` until `CLOSE`/end of transaction | — | — | — | — | `CLOSE` / transaction end |
 | Session state on the backend | non-`LOCAL` `SET`/`RESET`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `DISCARD`, `LISTEN`, SQL `PREPARE`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, `pg_advisory_lock*`, `set_config`, `nextval`/`currval`/`lastval`, `DECLARE ... WITH HOLD` | `SET time_zone`, `SET TRANSACTION ISOLATION LEVEL`, `CREATE TEMPORARY TABLE`, sequences | `#temp` tables, sequences | `seq.NEXTVAL/CURRVAL`, `ALTER SESSION`, `DBMS_OUTPUT`/`DBMS_SESSION` | none | **disconnect only** (irreversible) |
 
 Notes:
 
+* **What a plain read is** (mywire, mssqlwire). With autocommit off, Warp begins the backend transaction at the first
+  statement that might write, so a session that only reads holds no connection. A plain read is a single `SELECT` (or
+  `WITH ... SELECT`) that takes no lock, changes no session state, and calls nothing but built-in functions Warp knows
+  to be read-only (`count`, `coalesce`, `upper`, `getdate`, ...). Any other call begins the transaction: a user-defined
+  function, a schema-qualified or quoted function name, a built-in Warp does not list, and every SQL Server `EXEC` or
+  procedure RPC except the catalog procedures (`sp_columns`, `sp_tables`, ...). The session then holds its connection
+  until `COMMIT`/`ROLLBACK`, even if the function only reads, so size the pool for that. The test is on the text of
+  the statement: a write hidden behind a view, an operator, a cast, a function written without parentheses, or a
+  user function that shares a built-in's name and is called without a schema is not detected and, as the first
+  statement of a transaction, is committed at once.
+* **T-SQL `SET` when Warp translates** (mssqlwire, `emulate` mode). The backend is not given T-SQL settings. Settings
+  Warp may ignore (`NOCOUNT`, the `ANSI_*` options, `XACT_ABORT`, `TEXTSIZE`, `LOCK_TIMEOUT`,
+  `TRANSACTION ISOLATION LEVEL`, `DATEFORMAT`, `LANGUAGE`, ...) are dropped: a batch made only of them is
+  acknowledged, and in `SET NOCOUNT ON; INSERT ...` the rest runs. `IMPLICIT_TRANSACTIONS`, `ROWCOUNT` and `FMTONLY`
+  are applied by Warp itself (next bullet). The whole batch is refused (error 50000, nothing runs) for `NOEXEC`,
+  `PARSEONLY` or `SHOWPLAN_*` switched `ON`, for `SET ROWCOUNT n` followed by other statements in the same batch, for
+  `SET @variable` and any `SET` Warp does not know, and when transaction statements share such a batch with other
+  statements. Settings are recognised at the start of a batch and after a semicolon. Ignoring `DATEFORMAT`,
+  `LANGUAGE`, `ANSI_NULLS` or an isolation level can change what later statements mean. Bridge and Relay modes send
+  `SET` to the real SQL Server.
+* **`SET ROWCOUNT` and `SET FMTONLY` when Warp translates** (mssqlwire, `emulate` mode). Sent on their own (as JDBC
+  `setMaxRows` sends `SET ROWCOUNT n`), they stay in effect for the session until switched off:
+
+  | While in effect | `SET ROWCOUNT n` | `SET FMTONLY ON` |
+  |---|---|---|
+  | A single query (`SELECT`, `WITH ... SELECT`) | runs; the first `n` rows are returned | described: its columns, no rows |
+  | `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVE TRAN` | run | refused |
+  | `USE` and `SET` | handled as usual | handled as usual |
+  | Anything else: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `SELECT ... INTO`, DDL, `EXEC`, procedure calls (the catalog procedures count as queries), bulk copy | refused | refused |
+
+  A refused batch gets error 50000 and nothing in it runs or takes effect. `SET ROWCOUNT 0` and `SET FMTONLY OFF` end
+  the settings, as does a pooled connection being handed out again (TDS reset-connection flag). As in SQL Server, a
+  setting made inside `sp_executesql` or by a prepared statement ends with that call. Limits of what Warp does: it
+  cuts the result down after reading all of it from the backend, so a row limit saves the backend no work; a function
+  a limited query calls runs as often as without the limit, writes included (SQL Server's own functions cannot write);
+  and a description is the query wrapped as `SELECT * FROM (...) AS warp_fmtonly_probe WHERE 1 = 0`, which a backend
+  may reject (SQL Server does for `ORDER BY` without `TOP` and for `WITH`), in which case the client gets that error.
+  Postgres runs nothing of the wrapped query; MySQL may call the functions in it, so when any registered backend is
+  not Postgres, only a query calling nothing but built-ins Warp knows to be read-only is described, and others are
+  refused (a write hidden behind a view is not detected).
+* **MySQL `SET` when Warp translates** (mywire). Warp applies `autocommit`, a `time_zone` given as a literal or a bound
+  value (a zone name, or an offset such as `+05:30`, east of UTC being positive as in MySQL), and
+  `SET ... TRANSACTION ISOLATION LEVEL`, wherever they stand among the assignments of a statement, and acknowledges and
+  ignores every other setting. Turning `autocommit` on commits the open transaction only if it was off,
+  as in MySQL. A query that begins with `SET` may hold only `SET` statements (Connector/J with
+  `allowMultiQueries=true` can send several, and all are applied). With anything else in it, with or without a
+  semicolon, or with `SET STATEMENT ... FOR`, the whole query is refused with error 1064 and nothing runs; an
+  `autocommit` value other than `0`, `1`, `ON`, `OFF`, `TRUE`, `FALSE` or `DEFAULT` (a user variable, for instance) is
+  refused with error 1231. Ignored settings include `SET @variable`, so a later use of the variable does not see it.
+  Bridge and Relay modes send `SET` to the real MySQL.
+* **Functions that write, on orawire** (`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`, default `false`). The Oracle JDBC thin
+  driver sends the same bytes for a query whether the client's autocommit is on or off, so Warp cannot tell which the
+  client wants. By default a `SELECT` that is the first statement of a transaction runs in autocommit, so what its
+  function writes is committed at once, whatever the client's setting. With `true`, a `SELECT` that is not a plain read
+  (as above) joins the transaction: `ROLLBACK` undoes the write, but a client with autocommit **on** now has it
+  committed only with its next statement that carries the commit flag, and loses it if the session ends first. Turn it
+  on when clients that call writing functions from queries run with autocommit off. (Oracle itself rejects DML inside a
+  query unless the function is an autonomous transaction.)
 * **Session-state pins are irreversible** — Warp cannot prove a `SET` or temp table is gone, so the session keeps
   that physical connection until it disconnects. On disconnect the connection is wiped before it returns to the pool
   (`RESET ALL`, `DISCARD TEMP`, `DISCARD SEQUENCES`, `CLOSE ALL`, `UNLISTEN *`, `pg_advisory_unlock_all()`), or
@@ -3309,7 +3585,18 @@ learns which evidence to seek from, not something to embed into the model's own 
 | `sample_rows` | A representative sample of rows | Same row-cap syntax split as `compare_groups` |
 | `find_outliers` | Rows more than *threshold* standard deviations from the column's own mean (z-score), most extreme first | Same stddev-function and row-cap differences as `column_stats`/`compare_groups` |
 | `find_join_path` | Real breadth-first search over the schema's own foreign keys — the shortest JOIN chain between two tables, as a hop list plus ready-to-use JOIN SQL | Postgres/MySQL/SQL Server share one ANSI query (`information_schema.referential_constraints` joined to `key_column_usage` twice); Oracle uses `user_constraints`/`user_cons_columns` (no `information_schema` at all) |
-| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool |
+| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool. Firewall and access control apply in every mode (below) |
+
+**Firewall and access control.** `query_federated` and `explain_sql` obey the rules `execute_sql` does, for the
+calling user:
+
+- `query_federated` runs through the same pipeline as `execute_sql`, federated or not: rows are filtered, columns
+  masked, or the query is refused with the rule's own error. What applies to a federated query is listed in §4.3.1.
+- `explain_sql` first shows the firewall the statement **without** the `EXPLAIN` in front, so a rule on a statement
+  type (`SELECT`, `DELETE`) still matches. On Postgres and MySQL, row filters and column masks then rewrite the
+  statement being explained. On **Oracle and SQL Server** the statement is explained exactly as sent, so where a row
+  filter or a column mask would have to change it, it is refused (SQLSTATE `42501`), as is whatever access control
+  rejects outright. A refused statement is not sent to the backend.
 
 Table/column/group-by identifiers arrive as free-form tool arguments and get interpolated
 directly into SQL text (bind parameters can't stand in for identifiers) — every tool validates

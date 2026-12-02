@@ -77,9 +77,7 @@ public final class JdbcBackendExecutor implements BackendExecutor {
         this.lease = lease;
     }
 
-    @Override
-    public ExecutionResult execute(Statement statement) throws SQLException {
-
+    private void useLeasedConnection() throws SQLException {
         if (lease != null) {
             Connection leased = lease.acquire();
             if (leased != connection) {
@@ -87,6 +85,38 @@ public final class JdbcBackendExecutor implements BackendExecutor {
                 connection = leased;
             }
         }
+    }
+
+    /** Runs {@code statement}, which has no binds, as written through a plain {@code Statement}. A prepared one wraps it
+     * in {@code sp_executesql} on SQL Server, which undoes SET and USE and drops temporary tables when it returns. The
+     * first result is the answer, as with {@link #execute}; the rest are read so that a later error is not missed. */
+    ExecutionResult executeAsBatch(Statement statement) throws SQLException {
+        useLeasedConnection();
+        try (java.sql.Statement plain = connection.createStatement()) {
+            ExecutionResult result;
+            if (plain.execute(statement.sqlText())) {
+                try (ResultSet rs = plain.getResultSet()) {
+                    result = readResultSet(rs);
+                }
+            } else {
+                result = ExecutionResult.ofUpdate(Math.max(plain.getUpdateCount(), 0), 0);
+            }
+            while (plain.getMoreResults() || plain.getUpdateCount() != -1) {
+                // the remaining results of the batch
+            }
+            return result;
+        }
+    }
+
+    /** Prepared statements kept for reuse are closed: they were prepared for the connection as it was. */
+    void forgetStatements() {
+        closeAllCachedStatements();
+    }
+
+    @Override
+    public ExecutionResult execute(Statement statement) throws SQLException {
+
+        useLeasedConnection();
         if (nativeRlsInitializer != null
                 && (!statement.accessContext().isAnonymous() || nativeRlsInitializer.runEvenWhenAnonymous()
                         || nativeRlsInitializer.needsRunEvenWhenAnonymous(connection))) {

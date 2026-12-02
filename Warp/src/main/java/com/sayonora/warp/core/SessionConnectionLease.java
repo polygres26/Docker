@@ -224,6 +224,36 @@ public final class SessionConnectionLease implements AutoCloseable {
         }
     }
 
+    /** For a front end that passes transaction statements to the backend as written ({@link NativeBackendSession}): the
+     * backend itself says whether the connection has to be kept. Its autocommit mode is not touched here. */
+    void holdTransaction(boolean held) {
+        inTransaction = held;
+    }
+
+    /** Takes the held connection out of the pool instead of returning it: whatever is open or set on it goes with it. */
+    void discard() {
+        Connection c = connection;
+        connection = null;
+        inTransaction = false;
+        openCursors = 0;
+        sessionStateReason = null;
+        if (c == null) {
+            return;
+        }
+        releases++;
+        try {
+            if (evictor != null) {
+                evictor.accept(c);
+            }
+        } finally {
+            try {
+                c.close();
+            } catch (SQLException ignored) {
+                // already evicted
+            }
+        }
+    }
+
     public void pinCursor() {
         openCursors++;
     }

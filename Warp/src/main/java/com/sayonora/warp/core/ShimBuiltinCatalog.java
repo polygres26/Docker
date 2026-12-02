@@ -11,7 +11,7 @@ import java.util.Map;
  * (even with pg_oracle loaded) has no grammar for Oracle's bare {@code BEGIN proc(...); END;}
  * anonymous-block syntax at all -- it only understands its own {@code DO $$...$$} block or a plain
  * function call -- so a real Oracle wire client's {@code {call schema.func(?, ?)}} shape (which
- * orawire's {@code isPlSqlBlock}/{@code RequestLoop} already recognizes) needs rewriting into an
+ * orawire's {@code PlSqlBlocks}/{@code RequestLoop} already recognizes) needs rewriting into an
  * ordinary Postgres function call before Emulate mode can reach these real, working Shim functions
  * at all.
  *

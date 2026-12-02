@@ -150,12 +150,23 @@ public final class SessionStatePins {
         return sql != null && CLOSE_CURSOR.matcher(sql).matches();
     }
 
-    /** True for a plain read (SELECT/WITH without DML, locking clauses or INTO) that leaves no
-     * transaction-scoped effect behind, so it can run in autocommit and release the connection. Anything
-     * else is treated as (potentially) writing. */
+    /** True for a statement that reads like a plain read: SELECT/WITH without DML, locking clauses or INTO. It says
+     * nothing about the functions the statement calls, which may write; see {@link #isReadWithoutSideEffects}. */
     public static boolean isPureRead(SourceDialect dialect, String sql) {
         return sql != null && SELECT_OR_WITH.matcher(sql).find() && !WRITES_OR_LOCKS.matcher(sql).find()
                 && sessionStateReason(dialect, sql) == null;
+    }
+
+    /** True for a {@link #isPureRead plain read} that also calls nothing but built-ins known to change nothing, so a
+     * ROLLBACK has nothing of it to undo and it may run outside the client's transaction. Calling any other function
+     * counts as writing (see {@link ReadOnlyCalls}). */
+    public static boolean isReadWithoutSideEffects(SourceDialect dialect, String sql) {
+        return isPureRead(dialect, sql) && ReadOnlyCalls.only(dialect, sql);
+    }
+
+    /** True for the SQL Server catalog procedures ({@code sp_columns}, ...) drivers call to read metadata. */
+    public static boolean isCatalogProcedure(String name) {
+        return ReadOnlyCalls.isCatalogProcedure(name);
     }
 
     private SessionStatePins() {

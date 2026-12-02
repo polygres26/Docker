@@ -362,6 +362,11 @@ public final class CacheStage implements ExternalCallAware {
         SessionCacheContext session = statement.sessionCache();
         boolean lookupOnly = false;
         if (session != null) {
+            if (session.privateBackendState()) {
+                // The session's connection has state of its own: its answer is not another session's, nor theirs its.
+                stats.bypass(CacheStats.BYPASS_SESSION_STATE, extractFromTarget(sql));
+                return next.proceed(statement);
+            }
             if (session.hasPendingWrites() && session.pendingTouches(tablesOfRead(sql))) {
                 // This session has changed one of these tables and not committed: it has to see that,
                 // and nobody else may be handed it.

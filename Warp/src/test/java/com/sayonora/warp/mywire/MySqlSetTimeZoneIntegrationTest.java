@@ -36,24 +36,28 @@ class MySqlSetTimeZoneIntegrationTest {
                         .start()) {
 
             try (Connection conn = connect(warp, postgres); Statement stmt = conn.createStatement()) {
-                // current_setting('TimeZone') reads the REAL backend session's own GUC directly --
-                // unlike rendering a timestamptz value through the JDBC driver (which applies its
-                // own client-side local-timezone conversion independent of the server session),
-                // this is unambiguous proof the SET statement actually reached and changed the
-                // real backend connection, not a no-op.
+                // The text is rendered by the REAL backend session, so it shows both that SET reached it and which way
+                // the offset went: MySQL counts east of UTC as positive, a bare Postgres offset string the other way.
                 stmt.execute("SET time_zone = '+05:00'");
-                try (ResultSet rs = stmt.executeQuery("SELECT current_setting('TimeZone')")) {
-                    assertTrue(rs.next());
-                    assertEquals("+05:00", rs.getString(1),
-                            "SET time_zone must actually change the real backend session's own timezone GUC");
-                }
+                assertEquals("2026-01-01 05:00", midnightUtcAsShown(stmt));
 
                 stmt.execute("SET time_zone = '-08:00'");
-                try (ResultSet rs = stmt.executeQuery("SELECT current_setting('TimeZone')")) {
-                    assertTrue(rs.next());
-                    assertEquals("-08:00", rs.getString(1), "a second SET must actually change it again");
-                }
+                assertEquals("2025-12-31 16:00", midnightUtcAsShown(stmt), "a second SET must change it again");
+
+                stmt.execute("SET time_zone = '+5:45'");
+                assertEquals("2026-01-01 05:45", midnightUtcAsShown(stmt));
+
+                stmt.execute("SET time_zone = 'Asia/Kolkata'");
+                assertEquals("2026-01-01 05:30", midnightUtcAsShown(stmt), "a zone name needs no translation");
             }
+        }
+    }
+
+    private static String midnightUtcAsShown(Statement stmt) throws Exception {
+        try (ResultSet rs = stmt.executeQuery(
+                "SELECT to_char(timestamptz '2026-01-01 00:00:00+00', 'YYYY-MM-DD HH24:MI')")) {
+            assertTrue(rs.next());
+            return rs.getString(1);
         }
     }
 }

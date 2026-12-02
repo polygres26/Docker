@@ -184,6 +184,10 @@ public final class BackendConnectionPools {
         config.setConnectionTimeout(longEnv("WARP_POOL_CONNECT_TIMEOUT_MS", 5_000));
         config.setIdleTimeout(longEnv("WARP_POOL_IDLE_TIMEOUT_MS", 60_000));
         applyStatementCacheProperties(config, jdbcUrl);
+        if (jdbcUrl.startsWith("jdbc:mysql:")) {
+            // lets mywire's bridge mode hear from MySQL that a statement left session state behind on the connection
+            config.addDataSourceProperty("trackSessionState", "true");
+        }
         return new HikariDataSource(config);
     }
 
