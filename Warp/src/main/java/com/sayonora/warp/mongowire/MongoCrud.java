@@ -292,7 +292,7 @@ final class MongoCrud {
     private void invalidate(String db, String coll, BsonValue id) {
         if (cache != null && id != null) {
             try {
-                cache.invalidate(RowCache.key(db + "." + coll, PostgresDocumentStore.idKey(id), null));
+                cache.invalidate(RowCache.documentKey(db, coll, PostgresDocumentStore.idKey(id)));
             } catch (RuntimeException ignored) {
                 // cache is best effort
             }

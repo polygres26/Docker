@@ -35,14 +35,15 @@ public final class CacheStage implements ExternalCallAware {
 
     private static final Logger log = LoggerFactory.getLogger(CacheStage.class);
 
-    // The table a write statement names, with the optional quotes real drivers and ORMs put around it.
+    // The table a write statement names, with the optional quotes real drivers and ORMs put around it
+    // (captured with their quotes, which decide the case of the name -- see physicalWriteTarget).
     // Used to recognise writes to a row-cached table (dynamowire/mongowire shapes) and for labels; which
     // cached tables a statement affects is decided by mention (see mentionedTables), not by this.
     private static final Pattern WRITE_TARGET = Pattern.compile(
             "^\\s*(?:insert\\s+(?:ignore\\s+)?into|update(?:\\s+only)?|delete\\s+from|merge\\s+into|replace\\s+into"
                     + "|upsert\\s+into|create\\s+table(?:\\s+if\\s+not\\s+exists)?|alter\\s+table(?:\\s+only)?"
                     + "|drop\\s+table(?:\\s+if\\s+exists)?|truncate(?:\\s+table)?)\\s+"
-                    + "\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?",
+                    + "(\"?[A-Za-z_][\\w$]*\"?)(?:\\.(\"?[A-Za-z_][\\w$]*\"?))?",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern FROM_TARGET = Pattern.compile(
             "\\bfrom\\s+\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?", Pattern.CASE_INSENSITIVE);
@@ -82,9 +83,9 @@ public final class CacheStage implements ExternalCallAware {
     //
     // Unlike dynamowire's physical names (always a bare lowercase identifier), PostgresDocumentStore
     // ALWAYS double-quotes both the schema and the table ("db"."collection", case-preserving) --
-    // see its own qualifiedTable()/quoteIdent() -- so each identifier part here must accept an
-    // optional pair of double quotes, unlike the dynamowire patterns' bare-identifier-only groups.
-    private static final String MONGO_IDENT = "\"?([A-Za-z_][\\w$]*)\"?";
+    // see its own qualifiedTable()/quoteIdent() -- so each identifier part here may be quoted, and the
+    // group keeps the quotes: CacheSql#identifier needs them to tell "userProfiles" from userProfiles.
+    private static final String MONGO_IDENT = "(\"[A-Za-z_][\\w$]*\"|[A-Za-z_][\\w$]*)";
     private static final Pattern MONGO_ROW_LOOKUP = Pattern.compile(
             "^\\s*select\\s+doc\\s+from\\s+" + MONGO_IDENT + "\\." + MONGO_IDENT
                     + "\\s+where\\s+id\\s*=\\s*\\?\\s*;?\\s*$",
@@ -171,6 +172,7 @@ public final class CacheStage implements ExternalCallAware {
     private volatile RowCache rowCache;
     private volatile RowTableLookup rowTableLookup;
     private volatile java.util.function.Predicate<String> mongoTableLookup;
+    private volatile java.util.function.Predicate<String> mongoTableLookupAnyCase;
 
     // The generic (any-backend, any-table, any-PK-column-name) point-lookup/point-write cache --
     // see PrimaryKeyCatalog's own javadoc for scope and the "first backend wins" simplification.
@@ -528,11 +530,17 @@ public final class CacheStage implements ExternalCallAware {
         this.rowTableLookup = rowTableLookup;
     }
 
-    /** As {@link #setDynamoRowTableLookup}, for mongowire-backed tables -- a simple predicate
-     * (not {@link RowTableLookup}) since a Mongo document's key is always just {@code _id}, no
-     * sort-key equivalent to report. */
-    public void setMongoRowTableLookup(java.util.function.Predicate<String> mongoTableLookup) {
-        this.mongoTableLookup = mongoTableLookup;
+    /**
+     * As {@link #setDynamoRowTableLookup}, for mongowire collections, asked by {@link RowCache#documentTable} --
+     * simple predicates (not {@link RowTableLookup}) since a document's key is always just {@code _id}.
+     *
+     * @param collection whether that is a collection's table, case included: for names resolved from SQL
+     * @param collectionInAnyCase the same ignoring case: for names that carry no reliable case (declared ones)
+     */
+    public void setMongoRowTableLookup(java.util.function.Predicate<String> collection,
+            java.util.function.Predicate<String> collectionInAnyCase) {
+        this.mongoTableLookup = collection;
+        this.mongoTableLookupAnyCase = collectionInAnyCase;
     }
 
     /** @return {@code null} if {@code sql} isn't the exact single-table/primary-key-equality
@@ -582,9 +590,11 @@ public final class CacheStage implements ExternalCallAware {
         if (mongoTableLookup != null) {
             Matcher m = MONGO_ROW_LOOKUP.matcher(sql);
             if (m.matches()) {
-                String table = normalizeTable(m.group(1) + "." + m.group(2));
-                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    return lookupOrExecuteAndCache(RowCache.key(table, String.valueOf(binds.get(0)), null), "doc", statement, next, lookupOnly);
+                String database = CacheSql.identifier(m.group(1));
+                String collection = CacheSql.identifier(m.group(2));
+                if (mongoTableLookup.test(RowCache.documentTable(database, collection)) && binds != null && !binds.isEmpty()) {
+                    String key = RowCache.documentKey(database, collection, String.valueOf(binds.get(0)));
+                    return lookupOrExecuteAndCache(key, "doc", statement, next, lookupOnly);
                 }
             }
         }
@@ -1037,18 +1047,23 @@ public final class CacheStage implements ExternalCallAware {
         if (mongoTableLookup != null) {
             Matcher m = MONGO_ROW_WRITE.matcher(sql);
             if (m.matches()) {
-                String table = normalizeTable(m.group(1) != null ? m.group(1) + "." + m.group(2) : m.group(3) + "." + m.group(4));
-                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    return new RowWrite(RowCache.key(table, String.valueOf(binds.get(binds.size() - 1)), null), null);
+                int first = m.group(1) != null ? 1 : 3;
+                String database = CacheSql.identifier(m.group(first));
+                String collection = CacheSql.identifier(m.group(first + 1));
+                if (mongoTableLookup.test(RowCache.documentTable(database, collection)) && binds != null && !binds.isEmpty()) {
+                    String key = RowCache.documentKey(database, collection, String.valueOf(binds.get(binds.size() - 1)));
+                    return new RowWrite(key, null);
                 }
             }
         }
         if (writeTarget != null) {
             String table = normalizeTable(writeTarget);
-            boolean dynamo = rowTableLookup != null && rowTableLookup.hasSortKey(table) != null;
-            boolean mongo = mongoTableLookup != null && mongoTableLookup.test(table);
-            if (dynamo || mongo) {
+            if (rowTableLookup != null && rowTableLookup.hasSortKey(table) != null) {
                 return new RowWrite(null, table);
+            }
+            String exact = physicalWriteTarget(sql);
+            if (mongoTableLookup != null && mongoTableLookup.test(exact)) {
+                return new RowWrite(null, exact);
             }
         }
         return null;
@@ -1157,10 +1172,9 @@ public final class CacheStage implements ExternalCallAware {
      * as decided by the two protocol lookups this stage already holds -- or {@code null} when
      * neither protocol claims the table (no row-cache entries can exist for it, so a listener has
      * nothing to invalidate there). dynamowire keys by the BARE {@code dynamo_item_*} name (see
-     * {@code OperationHandlers#cacheKeyFor}); mongowire keys by {@code db.collection} as
-     * {@code MongoCommandDispatcher} spells it -- case-preserved -- while this stage's own SQL-side
-     * fast path lower-cases the same pair, so the mongowire case returns the case-preserved
-     * spelling and the caller is expected to also try {@link #normalizeTable}'s lower-cased form.
+     * {@code OperationHandlers#cacheKeyFor}); mongowire keys by {@link RowCache#documentTable}, which
+     * is the pair as given. A pair that matches a collection only ignoring case is claimed too, since
+     * declared names arrive in lower case; {@link RowCache#invalidateTable} ignores case to match.
      */
     public String rowCacheKeyFor(String schema, String table) {
         if (table == null) {
@@ -1170,9 +1184,9 @@ public final class CacheStage implements ExternalCallAware {
         if (dynamo != null && dynamo.hasSortKey(normalizeTable(table)) != null) {
             return normalizeTable(table);
         }
-        java.util.function.Predicate<String> mongo = this.mongoTableLookup;
-        if (mongo != null && schema != null && mongo.test(normalizeTable(schema + "." + table))) {
-            return schema + "." + table;
+        java.util.function.Predicate<String> mongo = this.mongoTableLookupAnyCase;
+        if (mongo != null && schema != null && mongo.test(RowCache.documentTable(schema, table))) {
+            return RowCache.documentTable(schema, table);
         }
         return null;
     }
@@ -1244,18 +1258,30 @@ public final class CacheStage implements ExternalCallAware {
         return dot > 0 ? normalizedTable.substring(dot + 1) : normalizedTable;
     }
 
-    /** Lower-cases an identifier the same way every index/row-cache key in this stage does --
-     * public so a caller of {@link #rowCacheKeyFor} can derive the SQL-side spelling too. */
+    /** Lower-cases a table name the way the result and primary-key tiers index it, and as dynamowire names
+     * its tables. Not for mongowire's rows, whose keys keep case ({@link RowCache#documentTable}). */
     public static String normalizeTable(String table) {
         return table.toLowerCase(java.util.Locale.ROOT);
     }
 
+    /** The table a write names, as written minus its quotes. */
     static String extractWriteTarget(String sql) {
         Matcher m = WRITE_TARGET.matcher(sql);
         if (!m.find()) {
             return null;
         }
-        return m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
+        String name = m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
+        return name.replace("\"", "");
+    }
+
+    /** The same table as Postgres resolves it: quoted parts keep their case, unquoted ones fold to lower case. */
+    private static String physicalWriteTarget(String sql) {
+        Matcher m = WRITE_TARGET.matcher(sql);
+        if (!m.find()) {
+            return null;
+        }
+        String first = CacheSql.identifier(m.group(1));
+        return m.group(2) == null ? first : first + "." + CacheSql.identifier(m.group(2));
     }
 
     static String extractFromTarget(String sql) {

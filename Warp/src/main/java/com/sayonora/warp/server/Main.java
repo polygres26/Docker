@@ -330,15 +330,13 @@ public final class Main {
                 : null;
         log.info("dynamowire GetItem cache: {} (WARP_DYNAMOWIRE_CACHE_ENABLED, default on; "
                         + "exact-key GetItem only, not Query/Scan; shared with a matching SQL "
-                        + "SELECT-by-primary-key via pgwire/mywire/mssqlwire/orawire, and with "
-                        + "mongowire's own exact-_id find on the same underlying table) ttlMs={}",
+                        + "SELECT-by-primary-key via pgwire/mywire/mssqlwire/orawire) ttlMs={}",
                 dynamoCacheEnabled ? "enabled" : "disabled", dynamoCacheTtlMs == null ? "30000" : dynamoCacheTtlMs);
         com.sayonora.warp.cluster.RowCache dynamoCache = dynamoCacheEnabled ? rowCache : null;
 
-        log.info("mongowire find cache: {} (WARP_MONGOWIRE_CACHE_ENABLED, default on; "
-                        + "exact-_id find only, not filtered find; shared with a matching SQL "
-                        + "SELECT-by-id via pgwire/mywire/mssqlwire/orawire, and with dynamowire's "
-                        + "own GetItem on the same underlying table) ttlMs={}",
+        log.info("mongowire row cache: {} (WARP_MONGOWIRE_CACHE_ENABLED, default on; "
+                        + "serves a SQL SELECT doc ... WHERE id = ? via pgwire/mywire/mssqlwire/orawire, "
+                        + "invalidated by mongowire writes; mongowire's own reads do not use it) ttlMs={}",
                 mongoCacheEnabled ? "enabled" : "disabled", mongoCacheTtlMs == null ? "30000" : mongoCacheTtlMs);
         com.sayonora.warp.cluster.RowCache mongoCache = mongoCacheEnabled ? rowCache : null;
 
@@ -869,7 +867,8 @@ public final class Main {
         // can be wired immediately, with no server-instance handle to wait on.
         if (cacheStage != null && mongoCache != null) {
             cacheStage.setRowCache(mongoCache);
-            cacheStage.setMongoRowTableLookup(com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTable);
+            cacheStage.setMongoRowTableLookup(com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTable,
+                    com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTableInAnyCase);
             log.info("cross-protocol row cache: SQL SELECT-by-id against a mongowire collection now shares its cache entry");
         }
         int boltWirePort = parseIntEnv("WARP_BOLTWIRE_PORT", 7687);

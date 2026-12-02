@@ -1,146 +1,225 @@
 package com.sayonora.warp.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
-import com.sayonora.warp.testsupport.WarpProcess;
 import com.sayonora.warp.testsupport.RealPostgres;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import com.sayonora.warp.testsupport.WarpProcess;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.time.Duration;
+import java.sql.SQLException;
 import org.bson.Document;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /**
- * End-to-end proof that {@link RowCache} is actually SHARED across mongowire and the SQL
- * frontends, not just present in both -- the same real, no-mock discipline as {@code
- * RowCacheSharingIntegrationTest} (dynamowire's own version of this test), but for mongowire: a
- * real MongoDB Java driver client and a real pgwire JDBC connection, against the same Warp
- * subprocess and the same real Postgres backend.
+ * The {@link RowCache} between mongowire and the SQL front ends, end to end: a real MongoDB Java driver and a real
+ * pgwire JDBC connection against one Warp subprocess and a real Postgres.
  *
- * <p>Deliberately does NOT set {@code WARP_MONGOWIRE_CACHE_ENABLED=false} the way the
- * mongowire error-mapping tests do (they're testing error paths that don't want the cache in the
- * way) -- this test's whole point needs the row cache on, which is the default.
+ * <p>The sharing is one-way. A SQL {@code SELECT doc ... WHERE id = ?} fills and reads the cache; mongowire never reads
+ * or fills it, and invalidates it on its writes. A third connection goes straight to Postgres, behind Warp's back: that
+ * is what tells a cached answer (the old value) from a fresh one.
  */
 class MongoRowCacheSharingIntegrationTest {
 
-    private static final String ADMIN_TOKEN = "mongo-row-cache-sharing-test-token";
+    private static RealPostgres postgres;
+    private static WarpProcess warp;
+    private static MongoClient mongo;
+    private static Connection sql;
+    private static Connection behindWarp;
 
-    /** The physical Postgres table mongowire creates for database {@code test} / collection
-     * {@code orders} -- see {@code PostgresDocumentStore.qualifiedTable}: always
-     * double-quoted, case-preserving {@code "db"."collection"}. Deliberately hardcoded here
-     * rather than discovered, the same way a real SQL client pointed at a mongowire-backed
-     * collection would have to know this name -- it's mongowire's own documented physical naming
-     * convention, not an implementation detail this test reaches into. */
-    private static final String PHYSICAL_TABLE = "\"test\".\"orders\"";
-
-    private static String metricsSummary(WarpProcess warp) throws Exception {
-        HttpClient http = HttpClient.newHttpClient();
-        HttpRequest req = HttpRequest.newBuilder(URI.create("http://localhost:" + warp.metricsPort() + "/api/metrics/summary"))
-                .header("Authorization", "Bearer " + ADMIN_TOKEN)
-                .timeout(Duration.ofSeconds(5))
-                .GET().build();
-        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
-        return resp.body();
+    @BeforeAll
+    static void start() throws Exception {
+        postgres = RealPostgres.start();
+        warp = WarpProcess.builder()
+                .pgBackend(postgres.host(), postgres.port(), postgres.database(), postgres.username(), postgres.password())
+                .frontend("mongowire", "WARP_MONGOWIRE_PORT")
+                .frontend("pgwire", "WARP_PGWIRE_PORT")
+                // Any non-empty list switches the cache on; document rows do not have to be listed.
+                .env("WARP_CACHE_TABLES", "unrelated_table")
+                .env("WARP_OTEL_ENDPOINT", "disabled")
+                .start();
+        mongo = MongoClients.create("mongodb://localhost:" + warp.port("mongowire") + "/?directConnection=true");
+        sql = DriverManager.getConnection("jdbc:postgresql://localhost:" + warp.port("pgwire") + "/postgres",
+                postgres.username(), postgres.password());
+        behindWarp = DriverManager.getConnection(
+                "jdbc:postgresql://" + postgres.host() + ":" + postgres.port() + "/" + postgres.database(),
+                postgres.username(), postgres.password());
     }
 
-    @Test
-    void aMongoInsertAndFindIsVisibleAsASqlCacheHitOnTheExactSameRow() throws Exception {
-        try (RealPostgres postgres = RealPostgres.start();
-                WarpProcess warp = WarpProcess.builder()
-                        .pgBackend(postgres.host(), postgres.port(), postgres.database(), postgres.username(), postgres.password())
-                        .frontend("mongowire", "WARP_MONGOWIRE_PORT")
-                        .frontend("pgwire", "WARP_PGWIRE_PORT")
-                        .env("WARP_CACHE_TABLES", PHYSICAL_TABLE)
-                        .env("WARP_ADMIN_TOKEN", ADMIN_TOKEN)
-                        .env("WARP_OTEL_ENDPOINT", "disabled")
-                        .start()) {
-
-            try (MongoClient client = MongoClients.create("mongodb://localhost:" + warp.port("mongowire") + "/?directConnection=true")) {
-                MongoCollection<Document> coll = client.getDatabase("test").getCollection("orders");
-                coll.insertOne(new Document("_id", "item-42").append("amount", 129.99));
-
-                // Real find, real Postgres round trip -- populates RowCache under the PHYSICAL
-                // table name ("test"."orders"|"item-42"|), not any mongowire-only key shape.
-                Document found = coll.find(new Document("_id", "item-42")).first();
-                assertTrue(found != null && "item-42".equals(found.getString("_id")));
-            }
-
-            // The actual cross-protocol claim: a real SQL SELECT-by-id over real pgwire/JDBC,
-            // against the physical table mongowire's find above already populated the row cache
-            // for -- CacheStage's own SQL-side fast path (tryRowCacheLookup) must find that exact
-            // entry and never touch Postgres for this read at all.
-            try (Connection conn = DriverManager.getConnection(
-                    "jdbc:postgresql://localhost:" + warp.port("pgwire") + "/postgres", postgres.username(), postgres.password());
-                    PreparedStatement ps = conn.prepareStatement(
-                            "SELECT doc FROM " + PHYSICAL_TABLE + " WHERE id = ?")) {
-                ps.setString(1, "\"item-42\"");
-                try (ResultSet rs = ps.executeQuery()) {
-                    assertTrue(rs.next(), "expected one row for id=\"item-42\"");
-                    String docJson = rs.getString(1);
-                    assertTrue(docJson.contains("item-42"),
-                            "the SQL-visible row must be the same document MongoDB wrote -- got: " + docJson);
-                    assertTrue(docJson.contains("129.99"),
-                            "the SQL-visible row must carry the same field MongoDB wrote -- got: " + docJson);
-                }
-            }
-
-            // Not "it returned the right data" (Postgres would also return the right data on a
-            // real, uncached round trip) -- specifically that it came from the shared row cache,
-            // under the pgwire protocol label, proving CacheStage's fast path is what served it.
-            String summary = metricsSummary(warp);
-            assertTrue(summary.contains("\"protocol\":\"pgwire\"") && summary.contains("\"outcome\":\"cache_hit\""),
-                    "expected a pgwire cache_hit in rttByOutcome (the SQL side hitting mongowire's "
-                            + "own populated row-cache entry) -- got: " + summary);
+    @AfterAll
+    static void stop() throws Exception {
+        if (behindWarp != null) {
+            behindWarp.close();
+        }
+        if (sql != null) {
+            sql.close();
+        }
+        if (mongo != null) {
+            mongo.close();
+        }
+        if (warp != null) {
+            warp.close();
+        }
+        if (postgres != null) {
+            postgres.close();
         }
     }
 
-    @Test
-    void aSqlUpdateByIdInvalidatesTheRowMongoDbSeesNext() throws Exception {
-        try (RealPostgres postgres = RealPostgres.start();
-                WarpProcess warp = WarpProcess.builder()
-                        .pgBackend(postgres.host(), postgres.port(), postgres.database(), postgres.username(), postgres.password())
-                        .frontend("mongowire", "WARP_MONGOWIRE_PORT")
-                        .frontend("pgwire", "WARP_PGWIRE_PORT")
-                        .env("WARP_CACHE_TABLES", PHYSICAL_TABLE)
-                        .env("WARP_ADMIN_TOKEN", ADMIN_TOKEN)
-                        .env("WARP_OTEL_ENDPOINT", "disabled")
-                        .start()) {
+    private static MongoCollection<Document> collection(String name) {
+        return mongo.getDatabase("test").getCollection(name);
+    }
 
-            try (MongoClient client = MongoClients.create("mongodb://localhost:" + warp.port("mongowire") + "/?directConnection=true")) {
-                MongoCollection<Document> coll = client.getDatabase("test").getCollection("orders");
-                coll.insertOne(new Document("_id", "item-77").append("status", "pending"));
-                // Warm the row cache the same way the other test does.
-                coll.find(new Document("_id", "item-77")).first();
+    private static void insert(String collection, String status) {
+        collection(collection).insertOne(new Document("_id", "u1").append("status", status));
+    }
 
-                // A real SQL UPDATE against the same id, over real pgwire/JDBC -- not through
-                // mongowire at all. CacheStage#invalidateRowCacheForPointWrite must drop the
-                // exact row-cache entry mongowire's own find above just populated. A real bind
-                // parameter, not an inlined literal: the invalidation regex (like the lookup one)
-                // only recognizes the `?`-placeholder shape a real prepared statement sends.
-                try (Connection conn = DriverManager.getConnection(
-                        "jdbc:postgresql://localhost:" + warp.port("pgwire") + "/postgres", postgres.username(), postgres.password());
-                        PreparedStatement ps = conn.prepareStatement(
-                                "UPDATE " + PHYSICAL_TABLE + " SET doc = ?::jsonb WHERE id = ?")) {
-                    ps.setString(1, "{\"_id\":\"item-77\",\"status\":\"shipped\"}");
-                    ps.setString(2, "\"item-77\"");
-                    ps.executeUpdate();
-                }
+    private static void mongoUpdate(String collection, String status) {
+        collection(collection).updateOne(new Document("_id", "u1"), new Document("$set", new Document("status", status)));
+    }
 
-                Document found = coll.find(new Document("_id", "item-77")).first();
-                assertEquals("shipped", found.getString("status"),
-                        "mongowire's find must see the fresh row the SQL UPDATE wrote, not a "
-                                + "stale row-cache entry from before the SQL-side write");
+    private static String mongoStatus(String collection) {
+        Document found = collection(collection).find(new Document("_id", "u1")).first();
+        return found == null ? null : found.getString("status");
+    }
+
+    /** The status in the {@code doc} column, read through Warp by exact id: the shape the row cache serves. */
+    private static String sqlStatus(String table) throws SQLException {
+        try (PreparedStatement ps = sql.prepareStatement("SELECT doc FROM " + table + " WHERE id = ?")) {
+            // The id column holds the Extended-JSON form of _id, so a string id keeps its quotes.
+            ps.setString(1, "\"u1\"");
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Document.parse(rs.getString(1)).getString("status") : null;
             }
         }
+    }
+
+    private static int update(Connection connection, String table, String status, String where, String id) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "UPDATE " + table + " SET doc = jsonb_set(doc, '{status}', to_jsonb(?::text)) WHERE " + where)) {
+            ps.setString(1, status);
+            ps.setString(2, id);
+            return ps.executeUpdate();
+        }
+    }
+
+    private static void changeBehindWarp(String table, String status) throws SQLException {
+        assertEquals(1, update(behindWarp, table, status, "id = ?", "\"u1\""));
+    }
+
+    private static void mongoWriteInvalidatesTheSqlRead(String name) throws SQLException {
+        String table = "\"test\".\"" + name + "\"";
+        insert(name, "new");
+        assertEquals("new", mongoStatus(name));
+        changeBehindWarp(table, "changed");
+        assertEquals("changed", sqlStatus(table), "mongowire's find must not have filled the row cache");
+        changeBehindWarp(table, "changed again");
+        assertEquals("changed", sqlStatus(table), "the second SQL read comes from the row cache");
+        mongoUpdate(name, "updated");
+        assertEquals("updated", sqlStatus(table), "a mongowire update must invalidate the row SQL cached");
+        collection(name).deleteOne(new Document("_id", "u1"));
+        assertNull(sqlStatus(table), "a mongowire delete must invalidate the row SQL cached");
+    }
+
+    @Test
+    void aMongoWriteInvalidatesTheRowSqlCachedInALowerCaseCollection() throws Exception {
+        mongoWriteInvalidatesTheSqlRead("profiles");
+    }
+
+    @Test
+    void aMongoWriteInvalidatesTheRowSqlCachedInAMixedCaseCollection() throws Exception {
+        mongoWriteInvalidatesTheSqlRead("userProfiles");
+    }
+
+    @Test
+    void collectionsDifferingOnlyInCaseKeepSeparateRows() throws Exception {
+        insert("accounts", "lower");
+        insert("Accounts", "upper");
+        assertEquals("lower", sqlStatus("\"test\".\"accounts\""));
+        assertEquals("upper", sqlStatus("\"test\".\"Accounts\""));
+
+        changeBehindWarp("\"test\".\"accounts\"", "lower behind");
+        mongoUpdate("Accounts", "upper updated");
+        assertEquals("upper updated", sqlStatus("\"test\".\"Accounts\""));
+        assertEquals("lower", sqlStatus("\"test\".\"accounts\""), "the other collection's row stays cached");
+    }
+
+    @Test
+    void anUnquotedSqlNameMeansTheLowerCaseTableAsInPostgres() throws Exception {
+        insert("sessionData", "mixed");
+        assertEquals("mixed", sqlStatus("\"test\".\"sessionData\""));
+        // There is no table test.sessiondata, so Postgres has to say so; the quoted table's cached row must not answer.
+        assertThrows(SQLException.class, () -> sqlStatus("test.sessionData"));
+
+        insert("devices", "plain");
+        assertEquals("plain", sqlStatus("\"test\".\"devices\""));
+        changeBehindWarp("\"test\".\"devices\"", "behind");
+        assertEquals("plain", sqlStatus("TEST.Devices"), "unquoted TEST.Devices is the same table, and the same cached row");
+        update(sql, "Test.DEVICES", "written unquoted", "id = ?", "\"u1\"");
+        assertEquals("written unquoted", sqlStatus("\"test\".\"devices\""));
+        update(sql, "Test.DEVICES", "by pattern", "id LIKE ?", "%u1%");
+        assertEquals("by pattern", sqlStatus("\"test\".\"devices\""));
+    }
+
+    /** {@code warp_invalidate} takes names in any case, so it has to reach a mixed-case collection. */
+    @Test
+    void aDeclaredInvalidationReachesAMixedCaseCollection() throws Exception {
+        String table = "\"test\".\"auditTrail\"";
+        insert("auditTrail", "first");
+        assertEquals("first", sqlStatus(table));
+        changeBehindWarp(table, "second");
+        assertEquals("first", sqlStatus(table));
+        try (var statement = sql.createStatement()) {
+            statement.executeQuery("SELECT warp_invalidate('test.auditTrail')").close();
+        }
+        assertEquals("second", sqlStatus(table));
+    }
+
+    @Test
+    void aSqlWriteInvalidatesTheRowsOfAMixedCaseCollection() throws Exception {
+        String table = "\"test\".\"orderLines\"";
+        insert("orderLines", "pending");
+        assertEquals("pending", sqlStatus(table));
+
+        // Names the one row.
+        update(sql, table, "by id", "id = ?", "\"u1\"");
+        assertEquals("by id", sqlStatus(table));
+
+        // Does not name it, so every cached row of the table has to go.
+        update(sql, table, "by pattern", "id LIKE ?", "%u1%");
+        assertEquals("by pattern", sqlStatus(table));
+
+        try (PreparedStatement ps = sql.prepareStatement("DELETE FROM " + table + " WHERE id = ?")) {
+            ps.setString(1, "\"u1\"");
+            assertEquals(1, ps.executeUpdate());
+        }
+        assertNull(sqlStatus(table));
+        assertNull(mongoStatus("orderLines"));
+    }
+
+    /**
+     * mongowire's source of truth is the {@code bson} column; {@code doc} is a mirror it writes for SQL readers. A SQL
+     * UPDATE of {@code doc} is therefore seen by SQL and not by MongoDB clients, and the next mongowire write of the
+     * document replaces it. Documented in docs/WARP_GUIDE.md, "The MongoDB store".
+     */
+    @Test
+    void aSqlUpdateOfTheDocColumnDoesNotChangeTheDocumentMongoDbReads() throws Exception {
+        String table = "\"test\".\"shipments\"";
+        insert("shipments", "pending");
+        assertEquals("pending", sqlStatus(table));
+
+        update(sql, table, "shipped", "id = ?", "\"u1\"");
+        assertEquals("shipped", sqlStatus(table));
+        assertEquals("pending", mongoStatus("shipments"));
+
+        collection("shipments").updateOne(new Document("_id", "u1"), new Document("$set", new Document("carrier", "x")));
+        assertEquals("pending", sqlStatus(table), "mongowire rewrote the mirror from its own copy");
     }
 }

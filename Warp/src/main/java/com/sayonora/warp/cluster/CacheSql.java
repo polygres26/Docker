@@ -140,6 +140,14 @@ final class CacheSql {
         return out.toString();
     }
 
+    /**
+     * The name Postgres resolves an identifier to, given as it is written in the statement: a quoted one keeps its case,
+     * an unquoted one folds to lower case. For plain identifiers only (no {@code ""} escapes).
+     */
+    static String identifier(String written) {
+        return written.indexOf('"') >= 0 ? written.replace("\"", "") : written.toLowerCase(Locale.ROOT);
+    }
+
     static boolean backslashEscapes(SourceDialect dialect) {
         return dialect == SourceDialect.MYSQL;
     }

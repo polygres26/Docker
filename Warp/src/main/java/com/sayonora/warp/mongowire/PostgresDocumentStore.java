@@ -1,5 +1,6 @@
 package com.sayonora.warp.mongowire;
 
+import com.sayonora.warp.cluster.RowCache;
 import com.sayonora.warp.core.BackendRegistry;
 import com.sayonora.warp.core.BackendTarget;
 import com.sayonora.warp.core.ShardingStrategy;
@@ -60,8 +61,13 @@ final class PostgresDocumentStore {
 
     private static final java.util.Set<String> knownPhysicalTables = ConcurrentHashMap.newKeySet();
 
-    static boolean isKnownPhysicalTable(String physicalTableLower) {
-        return knownPhysicalTables.contains(physicalTableLower);
+    /** Whether {@link RowCache#documentTable} names a collection's table, case included. */
+    static boolean isKnownPhysicalTable(String physicalTable) {
+        return knownPhysicalTables.contains(physicalTable);
+    }
+
+    static boolean isKnownPhysicalTableInAnyCase(String physicalTable) {
+        return knownPhysicalTables.stream().anyMatch(physicalTable::equalsIgnoreCase);
     }
 
     interface ConnectionSupplier {
@@ -437,7 +443,7 @@ final class PostgresDocumentStore {
                 throw e;
             }
         }
-        knownPhysicalTables.add((db + "." + coll).toLowerCase(java.util.Locale.ROOT));
+        knownPhysicalTables.add(RowCache.documentTable(db, coll));
         invalidateMeta(db, coll);
         return created;
     }
@@ -459,7 +465,7 @@ final class PostgresDocumentStore {
                 break;
             }
         }
-        knownPhysicalTables.add((db + "." + coll).toLowerCase(java.util.Locale.ROOT));
+        knownPhysicalTables.add(RowCache.documentTable(db, coll));
         if (allEnsured) {
             return;
         }
@@ -614,7 +620,7 @@ final class PostgresDocumentStore {
         }
         ENSURED.keySet().removeIf(k -> k.contains("|" + db + "."));
         META.keySet().removeIf(k -> k.contains("|" + db + "."));
-        knownPhysicalTables.removeIf(t -> t.startsWith(db.toLowerCase(java.util.Locale.ROOT) + "."));
+        knownPhysicalTables.removeIf(t -> t.startsWith(RowCache.documentTable(db, "")));
         return existed;
     }
 
@@ -645,7 +651,7 @@ final class PostgresDocumentStore {
         }
         invalidateMeta(db, from);
         invalidateMeta(db, to);
-        knownPhysicalTables.add((db + "." + to).toLowerCase(java.util.Locale.ROOT));
+        knownPhysicalTables.add(RowCache.documentTable(db, to));
     }
 
     private static String literal(String s) {

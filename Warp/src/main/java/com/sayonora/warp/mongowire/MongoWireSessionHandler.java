@@ -58,8 +58,13 @@ public final class MongoWireSessionHandler implements Runnable {
      * is package-private) recognize a SQL statement's target table as a mongowire collection --
      * delegates to the store's static registry, populated across every session as collections are
      * created. */
-    public static boolean isKnownMongoTable(String physicalTableLower) {
-        return PostgresDocumentStore.isKnownPhysicalTable(physicalTableLower);
+    public static boolean isKnownMongoTable(String physicalTable) {
+        return PostgresDocumentStore.isKnownPhysicalTable(physicalTable);
+    }
+
+    /** As {@link #isKnownMongoTable}, for a name that carries no reliable case. */
+    public static boolean isKnownMongoTableInAnyCase(String physicalTable) {
+        return PostgresDocumentStore.isKnownPhysicalTableInAnyCase(physicalTable);
     }
 
     @Override

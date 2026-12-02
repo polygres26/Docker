@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 class CacheInvalidationPayloadTest {
 
     /** Records every call, and answers {@code rowCacheKeyFor} the way CacheStage would for a
-     * dynamowire table (bare lower-case name) or a mongowire table (case-preserved db.collection). */
+     * dynamowire table (bare lower-case name) or a mongowire table (db.collection, case as given). */
     private static final class FakeTarget implements CacheInvalidationListener.Target {
         final List<String> calls = new ArrayList<>();
         String dynamoTable;
@@ -133,7 +133,7 @@ class CacheInvalidationPayloadTest {
     }
 
     @Test
-    void rowsLevelNotifyOnAMongowireTableInvalidatesBothCaseSpellings() {
+    void rowsLevelNotifyOnAMongowireTableInvalidatesThatCollectionsRowsOnly() {
         FakeTarget target = new FakeTarget();
         target.mongoTable = "Test.Orders";
         try (CacheInvalidationListener l = listener(target)) {
@@ -141,10 +141,8 @@ class CacheInvalidationPayloadTest {
         }
         assertEquals(List.of(
                 "table:Test.Orders",
-                // MongoCommandDispatcher keys db.collection case-preserved ...
-                "rows:Test.Orders:Test.Orders|\"item-42\"|;",
-                // ... while CacheStage's SQL fast path lower-cases the same pair.
-                "rows:test.orders:test.orders|\"item-42\"|;"),
+                // The names Postgres reports are the exact ones the keys use; test.orders is another collection.
+                "rows:Test.Orders:Test.Orders|\"item-42\"|;"),
                 target.calls);
     }
 
