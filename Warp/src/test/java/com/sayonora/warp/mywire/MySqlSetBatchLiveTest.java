@@ -234,9 +234,9 @@ class MySqlSetBatchLiveTest {
     void everySettingWarpCarriesOutIsCarriedOutWhereverItStands() throws Exception {
         try (Connection c = connect(""); Statement s = c.createStatement()) {
             s.execute("SET sql_mode='', time_zone='+05:00'");
-            assertEquals("+05:00", timeZone(s));
+            assertEquals("<+05>-05", timeZone(s)); // how Postgres names UTC+5
             s.execute("SET NAMES utf8mb4; SET @@session.time_zone = \"-08:00\";");
-            assertEquals("-08:00", timeZone(s));
+            assertEquals("<-08>+08", timeZone(s));
             s.execute("SET time_zone = 'UTC', autocommit = 0");
             assertEquals("UTC", timeZone(s));
             assertAutocommitOff(s, "SET time_zone = 'UTC', autocommit = 0");

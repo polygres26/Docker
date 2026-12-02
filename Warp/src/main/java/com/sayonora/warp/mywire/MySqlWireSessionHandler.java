@@ -766,17 +766,24 @@ public final class MySqlWireSessionHandler implements Runnable {
         }
     }
 
+    private static final java.util.regex.Pattern UTC_OFFSET = java.util.regex.Pattern.compile("[+-]\\d{1,2}:\\d{2}");
+
     // time_zone is a real, common setting any app relying on it (session-local date/time
-    // rendering, TIMESTAMPDIFF/CONVERT_TZ-style logic) gets silently wrong results without. The
-    // value is passed to Postgres's own SET TIME ZONE unchanged. MySQL's "SYSTEM" keyword has no
-    // equivalent meaning here (there is no real MySQL system config to defer to) and is ignored.
+    // rendering, TIMESTAMPDIFF/CONVERT_TZ-style logic) gets silently wrong results without. Zone
+    // names go to Postgres's own SET TIME ZONE unchanged. An offset has to be given to it as an
+    // interval: Postgres reads the bare string '+05:00' the POSIX way, as five hours WEST of UTC.
+    // MySQL's "SYSTEM" keyword has no equivalent meaning here (there is no real MySQL system
+    // config to defer to) and is ignored.
     private void setTimeZone(String value) throws SQLException {
         if (value.isEmpty() || "system".equalsIgnoreCase(value)) {
             return;
         }
         // A plain session setting: recorded on the lease and replayed on whichever backend connection the session
         // gets next instead of pinning it (see SessionConnectionLease#recordSetting).
-        applySetting("timezone", "SET TIME ZONE '" + value.replace("'", "''") + "'", "SET time_zone");
+        String zone = UTC_OFFSET.matcher(value).matches()
+                ? "INTERVAL '" + value + "' HOUR TO MINUTE"
+                : "'" + value.replace("'", "''") + "'";
+        applySetting("timezone", "SET TIME ZONE " + zone, "SET time_zone");
     }
 
     // MySQL and Postgres share the exact same four standard isolation level names, so no value

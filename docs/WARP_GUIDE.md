@@ -3185,8 +3185,9 @@ Notes:
   `setMaxRows` sends the former), and ignoring `DATEFORMAT`, `LANGUAGE`, `ANSI_NULLS` or an isolation level can change
   what later statements mean. Bridge and Relay modes send `SET` to the real SQL Server.
 * **MySQL `SET` when Warp translates** (mywire). Warp applies `autocommit`, a `time_zone` given as a literal or a bound
-  value, and `SET ... TRANSACTION ISOLATION LEVEL`, wherever they stand among the assignments of a statement, and
-  acknowledges and ignores every other setting. Turning `autocommit` on commits the open transaction only if it was off,
+  value (a zone name, or an offset such as `+05:30`, east of UTC being positive as in MySQL), and
+  `SET ... TRANSACTION ISOLATION LEVEL`, wherever they stand among the assignments of a statement, and acknowledges and
+  ignores every other setting. Turning `autocommit` on commits the open transaction only if it was off,
   as in MySQL. A query that begins with `SET` may hold only `SET` statements (Connector/J with
   `allowMultiQueries=true` can send several, and all are applied). With anything else in it, with or without a
   semicolon, or with `SET STATEMENT ... FOR`, the whole query is refused with error 1064 and nothing runs; an
