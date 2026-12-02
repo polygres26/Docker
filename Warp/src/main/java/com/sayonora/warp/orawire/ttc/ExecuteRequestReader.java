@@ -61,7 +61,7 @@ public final class ExecuteRequestReader {
         int definesPointer = r.readUint8();
         long numDefines = r.readUb4();
         if (definesPointer != 0 || numDefines != 0) {
-            throw new UnsupportedOperationException("column defines not supported in narrow slice");
+            throw new UnsupportedOperationException("column defines are not supported");
         }
 
         r.readUb4();
@@ -248,10 +248,12 @@ public final class ExecuteRequestReader {
      * printable ASCII bytes as the statement. This is deliberately narrower than {@link #read}: no
      * bind variables, no column defines, no non-fresh-parse (re-execute) support -- exactly what a
      * dblink-forwarded remote query (a single, self-contained SELECT with no placeholders, generated
-     * by Oracle's own dblink layer, not authored by an end user) actually needs. Only used as an
-     * explicit fallback in {@code RequestLoop} when {@link #read} throws
-     * {@link ArrayIndexOutOfBoundsException} parsing an Execute request -- something the existing
-     * every legacy (non-native-OCI) client-shaped traffic this codebase already handles has never been observed to do.
+     * by Oracle's own dblink layer, not authored by an end user) actually needs. SQL*Plus requests go
+     * through it too.
+     *
+     * <p><b>Native-OCI sessions only</b> ({@code RequestLoop#readExecuteRequest}). It runs whatever looks
+     * like SQL in the bytes it is given, and in any other client's request those bytes include bind
+     * values: a thin client's request that {@link #read} cannot parse is refused, never searched.
      */
     public static ExecuteRequest readByScanningForSql(byte[] rawPayload) {
         int sqlStart = findSqlStatementStart(rawPayload);
