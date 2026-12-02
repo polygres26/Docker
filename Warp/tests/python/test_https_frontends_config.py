@@ -1,6 +1,6 @@
 """Failure and opt-out behaviour of the HTTPS listeners of the API frontends: a bad certificate configuration leaves every frontend
 on plaintext and /api/interfaces says so, and WARP_<NAME>_HTTP_DISABLED closes the plaintext port. Separate module so each test
-runs its own Warp after test_https_frontends' shared Warp is gone (a Developer license allows three live instances)."""
+runs its own Warp after test_https_frontends' shared Warp is gone."""
 import socket
 
 import pytest

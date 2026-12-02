@@ -128,28 +128,21 @@ public final class RedisWireServer {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 client.setTcpNoDelay(true);
                 if (!gate.acceptTcp(client)) {
                     continue;
                 }
-                gated = true;
                 if (store.clients.size() >= options.maxClients()) {
                     store.rejectedConnections.incrementAndGet();
                     client.getOutputStream().write("-ERR max number of clients reached\r\n".getBytes(StandardCharsets.US_ASCII));
                     client.close();
-                    gate.release();
                     continue;
                 }
-                Session session = new Session(store, registry, client, pushes, gate::release);
+                Session session = new Session(store, registry, client, pushes);
                 sessions.execute(session);
-                gated = false;
             } catch (Exception e) {
                 log.warn("rediswire: dropping a connection that could not be served: {}", e.toString());
-                if (gated) {
-                    gate.release();
-                }
                 try {
                     client.close();
                 } catch (IOException ignored) {

@@ -1,6 +1,5 @@
 package com.sayonora.migration.readiness;
 
-import com.sayonora.migration.core.MigrationLicensing;
 import com.sayonora.migration.verify.VerificationResult;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -74,7 +73,6 @@ public final class CutoverReadinessChecker {
      */
     public CutoverReadinessReport check(String sourceKey, boolean hasLiveChangeFeed, long maxLagSeconds,
             VerificationResult verification) throws SQLException {
-        MigrationLicensing.requireEnterpriseForCutoverReadiness();
         List<ReadinessCheck> checks = new ArrayList<>();
         try (Connection conn = open()) {
             checks.add(checkPartitions(conn, sourceKey));

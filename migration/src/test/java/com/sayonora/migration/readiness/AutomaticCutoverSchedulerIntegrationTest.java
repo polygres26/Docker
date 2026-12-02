@@ -1,20 +1,15 @@
 package com.sayonora.migration.readiness;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sayonora.migration.checkpoint.CdcCheckpointStore;
-import com.sayonora.migration.core.MigrationLicensing;
-import com.sayonora.migration.core.MigrationLicensingTestSupport;
 import com.sayonora.migration.coordinator.PartitionLeaseStore;
 import com.sayonora.migration.testsupport.RealPostgres;
-import com.sayonora.warp.license.LicenseTier;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -28,26 +23,8 @@ class AutomaticCutoverSchedulerIntegrationTest {
 
     private static final String SOURCE_KEY = "mysql:mydb.orders";
 
-    @AfterEach
-    void resetTier() {
-        MigrationLicensingTestSupport.reset();
-    }
-
-    @Test
-    void freeTierRefusesToConstructOutright() throws Exception {
-        MigrationLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
-        try (RealPostgres postgres = RealPostgres.start()) {
-            CutoverReadinessChecker checker = new CutoverReadinessChecker(postgres.jdbcUrl(), postgres.username(),
-                    postgres.password());
-            IllegalStateException e = assertThrows(IllegalStateException.class,
-                    () -> new AutomaticCutoverScheduler(checker, SOURCE_KEY, true, 10, null, () -> { }));
-            assertTrue(e.getMessage().contains("WARP_LICENSE_KEY"));
-        }
-    }
-
     @Test
     void firesTheCutoverActionExactlyOnceAssoonAsReady() throws Exception {
-        MigrationLicensingTestSupport.forceTier(LicenseTier.ENTERPRISE);
         try (RealPostgres postgres = RealPostgres.start()) {
             CdcCheckpointStore checkpoints = new CdcCheckpointStore(postgres.jdbcUrl(), postgres.username(),
                     postgres.password());

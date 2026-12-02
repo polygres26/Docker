@@ -486,7 +486,7 @@ def test_concurrent_writers_get_unique_generated_ids(warp1):
     load(warp1, "empty")
 
     def work(k):
-        c = gclient.Client(url(warp1), "g", pool_size=1)  # Developer edition caps a Warp at 25 concurrent connections
+        c = gclient.Client(url(warp1), "g", pool_size=1)
         try:
             for i in range(20):
                 c.submit(f"g.addV('w').property('k',{k}).property('i',{i})").all().result()

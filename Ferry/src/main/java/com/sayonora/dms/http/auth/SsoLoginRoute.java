@@ -10,10 +10,8 @@ import java.util.Map;
 /**
  * {@code POST /api/sso-login} -- the bearer-token counterpart to {@link LoginRoute}'s
  * username/password form. Registered by {@code DmsHttpServer} only when {@code
- * SAYONORA_SSO_JWT_SECRET} is set AND the process is Enterprise-licensed (see {@link SsoAuth}'s
- * own constructor gate); unset means this route doesn't exist at all rather than existing and
- * always 501ing, so a free-tier deployment's {@code /api/sso-login} is a plain 404 like any other
- * route it never registered.
+ * SAYONORA_SSO_JWT_SECRET} is set; unset means this route doesn't exist at all rather than
+ * existing and always rejecting.
  */
 public class SsoLoginRoute implements RouteHandler {
 

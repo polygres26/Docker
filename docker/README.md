@@ -75,4 +75,5 @@ build-it-yourself path.
 
 ## License
 
-MIT — see each image's own repo for details.
+Everything here is free for everyone: no license key, no limits. Warp is released under the MIT
+license.

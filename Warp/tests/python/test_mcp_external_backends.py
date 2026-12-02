@@ -3,8 +3,7 @@ DynamoDB Local container and a real MinIO bucket, next to the gateway's default 
 emulated dynamowire store (so `get_item` needs `backend` to pick real vs emulated). Real Warp
 subprocess, real boto3 clients to verify effects independently; no mocks.
 
-(Developer edition caps a WARP_BACKENDS set at three backends -- default + DynamoDB + S3 here; the
-Mongo/Postgres mix lives in test_mcp_backend_model.py.)
+(The Mongo/Postgres mix lives in test_mcp_backend_model.py.)
 """
 import json
 import os

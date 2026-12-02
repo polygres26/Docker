@@ -34,24 +34,10 @@ ADD_OPENS = [
     "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
 ]
 
-# The compiled test classes beside the jar hold the launcher that starts Warp under a throwaway Enterprise license.
-TEST_CLASSES = os.environ.get("WARP_TEST_CLASSES") or os.path.join(os.path.dirname(JAR_PATH), "test-classes")
-TEST_LAUNCHER = "com.sayonora.warp.license.EnterpriseTestLauncher"
-
-
-def warp_command(env, developer_tier=False):
-    """The java command for a Warp under test. Database emulations, and anything past the Developer edition's limits,
-    need an Enterprise license: with a WARP_LICENSE_KEY in env, or developer_tier=True (which drops that key from env),
-    the jar runs as shipped; otherwise it starts through the test-only launcher."""
+def warp_command(env):
+    """The java command for a Warp under test: the shaded jar, as shipped."""
     java_bin = os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else "java"
-    if developer_tier:
-        env.pop("WARP_LICENSE_KEY", None)
-    if developer_tier or env.get("WARP_LICENSE_KEY", "").strip():
-        return [java_bin, *ADD_OPENS, "-jar", JAR_PATH]
-    if not os.path.exists(os.path.join(TEST_CLASSES, *TEST_LAUNCHER.split(".")) + ".class"):
-        raise RuntimeError(f"{TEST_LAUNCHER} not found in {TEST_CLASSES} -- run `mvn -DskipTests package` in Warp/, "
-                           "point WARP_TEST_CLASSES at a build's test-classes, or set WARP_LICENSE_KEY")
-    return [java_bin, *ADD_OPENS, "-cp", JAR_PATH + os.pathsep + TEST_CLASSES, TEST_LAUNCHER]
+    return [java_bin, *ADD_OPENS, "-jar", JAR_PATH]
 
 
 def free_port():
@@ -196,7 +182,7 @@ class WarpProcess:
     """A real Warp process (the shaded jar), pointed at a real Postgres backend."""
 
     def __init__(self, postgres: RealPostgres, frontend_env_var: str, frontend_name="frontend",
-                 extra_env=None, developer_tier=False):
+                 extra_env=None):
         if not os.path.exists(JAR_PATH):
             raise RuntimeError(
                 f"{JAR_PATH} not found -- run `mvn -DskipTests package` in Warp/ before these tests")
@@ -214,8 +200,7 @@ class WarpProcess:
 
         env = dict(os.environ)
         env.update({
-            # Real bug, found live while chasing a Developer-license "instance cap" failure during
-            # a full-suite pytest run (`liveElsewhere + 1 > max`, capped at 3): ServerOptions.java
+            # Real bug, found live during a full-suite pytest run: ServerOptions.java
             # actually reads WARP_HOST/WARP_PORT/WARP_DATABASE/WARP_USER/WARP_PASSWORD for its
             # config-primary/backend Postgres connection (see README.md's own env var table and
             # ServerOptions.parse) -- WARP_PG_HOST/WARP_PG_PORT/etc, the names previously set here,
@@ -229,8 +214,7 @@ class WarpProcess:
             # container was actually bound to a different, randomly-chosen port. Every test in this
             # suite (old and new) was consequently sharing ONE uncontrolled external Postgres
             # instance instead of getting real per-test isolation, and their warp_nodes heartbeat
-            # rows piled up in it across test files until the Developer license's instance cap
-            # tripped. Fixed by using the real env var names.
+            # rows piled up in it across test files. Fixed by using the real env var names.
             "WARP_HOST": "localhost",
             "WARP_PORT": str(postgres.port),
             "WARP_DATABASE": "postgres",
@@ -252,7 +236,7 @@ class WarpProcess:
         if extra_env:
             env.update({k: str(v) for k, v in extra_env.items()})
 
-        cmd = warp_command(env, developer_tier)
+        cmd = warp_command(env)
         self.process = subprocess.Popen(
             cmd, env=env, cwd=REPO_ROOT,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -269,7 +253,7 @@ class WarpProcess:
         try:
             self._wait_ready()
         except BaseException:
-            # never leave a half-started JVM (it would hold ports and a license instance slot)
+            # never leave a half-started JVM (it would hold ports)
             self.close()
             raise
 

@@ -2,7 +2,6 @@ package com.sayonora.dms.migration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mongodb.client.MongoClient;
@@ -95,10 +94,7 @@ class MigrationJobRunnerIntegrationTest {
             request.warpGrpcPort = warp.port("grpc");
             request.warpGrpcUser = postgres.username();
             request.warpGrpcPassword = postgres.password();
-            request.parallelism = 4; // free tier (no WARP_LICENSE_KEY in this test env) clamps
-                                      // this to 1 inside Coordinator itself -- proves the real
-                                      // license gate applies even when Advisor is the one launching
-                                      // the job, not just a direct Migrate*Cli invocation.
+            request.parallelism = 4;
             request.sourceConfig = Map.of(
                     "uri", mongo.connectionString(),
                     "sourceDb", "src",
@@ -122,10 +118,7 @@ class MigrationJobRunnerIntegrationTest {
 
                 assertTrue(runner.list().stream().anyMatch(j -> j.id.equals(state.id)),
                         "the started job should show up in the job list");
-                // Free tier (no WARP_LICENSE_KEY in this test env): a second job while this one
-                // is still RUNNING must be refused outright, not silently queued or double-run --
-                // proves MigrationLicensing.requireCapacityForAnotherConcurrentJob is actually wired
-                // into the real HTTP-facing start() path, not just unit-tested in isolation.
+                // A second job can be started while this one is still running.
                 MigrationJobRequest secondRequest = new MigrationJobRequest();
                 secondRequest.connectorType = "MONGO";
                 secondRequest.targetConnectionId = targetConnection.id;
@@ -134,9 +127,9 @@ class MigrationJobRunnerIntegrationTest {
                 secondRequest.warpGrpcUser = postgres.username();
                 secondRequest.warpGrpcPassword = postgres.password();
                 secondRequest.sourceConfig = request.sourceConfig;
-                IllegalStateException capacity = assertThrows(IllegalStateException.class,
-                        () -> runner.start(secondRequest));
-                assertTrue(capacity.getMessage().contains("WARP_LICENSE_KEY"));
+                MigrationJobRunner.JobState second = runner.start(secondRequest);
+                assertTrue(runner.list().stream().anyMatch(j -> j.id.equals(second.id)));
+                runner.stop(second.id);
             } finally {
                 // Ask the job's live change-feed loop to stop before this test's own try-with-
                 // resources tears down the real Mongo/Postgres/Warp containers underneath it --

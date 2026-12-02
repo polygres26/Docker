@@ -28,8 +28,8 @@ public class AuthGuard {
      * groups (saved connections, migration jobs) with this instead of {@link #require}; every
      * other route stays plain {@link #require} since it's either read-only already or doesn't
      * touch anything a viewer shouldn't see (see {@code DmsHttpServer}'s own route table for
-     * which is which). On the free/Developer tier this is a no-op in practice -- there is no
-     * VIEWER session to ever reach the 403 branch, see {@code DmsLicensing#rbacAllowed}. */
+     * which is which). Without a configured viewer account there
+     * is no VIEWER session to reach the 403 branch. */
     public static RouteHandler requireAdminForMutations(AdminAuth auth, RouteHandler inner) {
         return (request, response) -> {
             String token = readCookie(request, COOKIE_NAME);

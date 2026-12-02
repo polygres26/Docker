@@ -7,7 +7,7 @@ import {
 } from '../api/client'
 import { readinessOf } from '../api/readiness'
 import {
-  Button, DataTable, EmptyState, KpiStrip, Loading, Meter, Notice, PageHeader, Section, StatusPill, Tag, compact, formatLicenseLimit,
+  Button, DataTable, EmptyState, KpiStrip, Loading, Meter, Notice, PageHeader, Section, StatusPill, Tag, compact,
   type KpiItem, type Tone,
 } from '../components/ui'
 import { errorText, targetOf, useLoad } from '../hooks'
@@ -133,7 +133,7 @@ export default function Overview() {
             <Link className={styles.typeCard} to="/interfaces/sql"><strong>SQL drivers</strong><span>{byKind('sql').map((i) => i.label).join(', ') || 'none listening'}</span><b>{compact(sumReq('sql'))}</b><small>statements</small></Link>
             <Link className={styles.typeCard} to="/interfaces/api"><strong>API endpoints</strong><span>{byKind('api').length} listening{byKind('api').length ? `: ${byKind('api').slice(0, 4).map((i) => i.label).join(', ')}${byKind('api').length > 4 ? '…' : ''}` : ''}</span><b>{compact(sumReq('api'))}</b><small>operations</small></Link>
             <Link className={styles.typeCard} to="/interfaces/mcp"><strong>MCP servers</strong><span>{endpoints.data ? `${endpoints.data.length} endpoint${endpoints.data.length === 1 ? '' : 's'}` : byKind('mcp').map((i) => i.label).join(', ')}</span><b>{compact((m?.mcpTools ?? []).reduce((s, t) => s + t.calls, 0))}</b><small>tool calls</small></Link>
-            <Link className={styles.typeCard} to="/infrastructure"><strong>Backends</strong><span>{sets.data ? `${sets.data.sets.length} set${sets.data.sets.length === 1 ? '' : 's'}` : ''}</span><b>{sets.data ? sets.data.backendCount : '—'}</b><small>of {formatLicenseLimit(sets.data?.maxBackends)} licensed</small></Link>
+            <Link className={styles.typeCard} to="/infrastructure"><strong>Backends</strong><span>{sets.data ? `${sets.data.sets.length} set${sets.data.sets.length === 1 ? '' : 's'}` : ''}</span><b>{sets.data ? sets.data.backendCount : '—'}</b><small>configured</small></Link>
           </div>
         )}
       </Section>

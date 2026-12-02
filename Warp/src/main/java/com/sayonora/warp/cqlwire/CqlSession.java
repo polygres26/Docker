@@ -28,18 +28,16 @@ final class CqlSession implements Runnable {
     private final Socket socket;
     private final Engine engine;
     private final ClientState cs = new ClientState();
-    private final Runnable onClose;
     private OutputStream out;
     private int version = 4;
     private boolean ready;
     private final Consumer<Result.SchemaEvent> eventListener = this::sendEvent;
     private boolean registered;
 
-    CqlSession(CqlWireServer server, Socket socket, Runnable onClose) {
+    CqlSession(CqlWireServer server, Socket socket) {
         this.server = server;
         this.socket = socket;
         this.engine = server.engine();
-        this.onClose = onClose;
         cs.localAddress = socket.getLocalAddress().getHostAddress();
     }
 
@@ -121,7 +119,6 @@ final class CqlSession implements Runnable {
             if (registered) {
                 engine.removeListener(eventListener);
             }
-            onClose.run();
         }
     }
 

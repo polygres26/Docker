@@ -197,15 +197,10 @@ public final class NodeRegistry {
         }
     }
 
-    /** How many instances are live RIGHT NOW, cluster-wide -- the license-tier instance cap's
-     * enforcement primitive (see {@code Main}'s startup sequence and {@code
-     * com.sayonora.warp.license.License#maxInstances}). Deliberately a cheap {@code count(*)}
-     * rather than routing through {@link #listAll} and counting rows -- called once at startup,
-     * before this instance's own heartbeat has been written yet, so it counts every OTHER
-     * currently-live instance; the caller adds 1 for itself. Same 30s "up" freshness window
+    /** How many instances are live RIGHT NOW, cluster-wide. Deliberately a cheap {@code count(*)}
+     * rather than routing through {@link #listAll} and counting rows. Same 30s "up" freshness window
      * {@link #listAll} uses for its own status column, not the 24h hard-delete threshold {@link
-     * #heartbeatOnce} prunes with -- a node that stopped heartbeating 40s ago shouldn't still
-     * occupy a Developer-tier instance slot just because its stale row hasn't been swept yet. */
+     * #heartbeatOnce} prunes with. */
     public static int countLive(com.sayonora.warp.server.ServerOptions options) throws SQLException {
         try (Connection conn = com.sayonora.warp.pgwire.PgConnections.open(options); Statement st = conn.createStatement();
                 ResultSet rs = st.executeQuery(

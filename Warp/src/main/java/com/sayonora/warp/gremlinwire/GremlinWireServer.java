@@ -156,27 +156,15 @@ public final class GremlinWireServer {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 client.setTcpNoDelay(true);
                 if (!gate.acceptTcp(client)) {
                     continue;
                 }
-                gated = true;
                 Socket c = client;
-                sessions.execute(() -> {
-                    try {
-                        serve(c);
-                    } finally {
-                        gate.release();
-                    }
-                });
-                gated = false;
+                sessions.execute(() -> serve(c));
             } catch (Exception e) {
                 log.warn("gremlinwire: dropping a connection that could not be served: {}", e.toString());
-                if (gated) {
-                    gate.release();
-                }
                 try {
                     client.close();
                 } catch (IOException ignored) {

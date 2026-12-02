@@ -282,10 +282,8 @@ these are listed here with effort estimates rather than attempted as risky rewri
   exercised against EMULATE's plain-Postgres degraded path, not against a pg_oracle-equipped
   backend -- a real deployment would normally have the extension installed. Building it is a
   reasonable next step, not attempted here.
-- **License instance cap**: the Developer license's 3-live-instance limit was respected by
-  design (one Oracle container is not a Warp instance; at most two Warp processes -- RELAY and
-  EMULATE -- run at once in this framework), so it was never hit, but wasn't stress-tested either
-  (e.g. running all three engines' matrices concurrently, which this task didn't ask for).
+- **Concurrency**: at most two Warp processes -- RELAY and EMULATE -- run at once in this framework;
+  running all three engines' matrices concurrently wasn't tried.
 
 ## No pyyaml on this machine
 

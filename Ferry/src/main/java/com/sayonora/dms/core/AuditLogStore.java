@@ -17,14 +17,8 @@ import org.slf4j.LoggerFactory;
  * shape as {@link ConnectionStore} (same file, same {@code SAYONORA_DATA_DIR}, same pool key),
  * a second table rather than a second storage mechanism.
  *
- * <p>{@link #record} is a genuine no-op unless {@link DmsLicensing#auditLoggingEnabled()} is
- * {@code true} -- the free/Developer tier's mutating actions still happen exactly the same, they
- * just aren't recorded to a queryable audit trail beyond this process's own SLF4J logs (every
- * caller of this class already logs the same event at INFO/WARN independently -- see {@code
- * AdminAuth}, {@code ConnectionsRoute}, {@code MigrationJobsRoute} -- so nothing is silently lost,
- * only the structured, queryable record of it is Enterprise-only). Deliberately fails OPEN, not
- * closed: a database hiccup while writing an audit entry must never block the actual action being
- * audited (see {@link #record}'s own try/catch) -- an admin console that stops working because its
+ * <p>Deliberately fails OPEN, not closed: a database hiccup while writing an audit entry must never
+ * block the actual action being audited (see {@link #record}'s own try/catch) -- an admin console that stops working because its
  * OWN audit log is unavailable would be a worse outcome than an audit trail with a gap in it.
  */
 public class AuditLogStore {
@@ -61,13 +55,9 @@ public class AuditLogStore {
         }
     }
 
-    /** Records one audit entry -- a real no-op (not even a connection borrowed) on the
-     * free/Developer tier. Never throws: a failure writing the audit entry is logged and
-     * swallowed rather than propagated, see this class's own javadoc on failing open. */
+    /** Records one audit entry. Never throws: a failure writing it is logged and swallowed rather
+     * than propagated, see this class's own javadoc on failing open. */
     public void record(String actor, String action, String detail) {
-        if (!DmsLicensing.auditLoggingEnabled()) {
-            return;
-        }
         try (Connection connection = borrow();
                 PreparedStatement ps = connection.prepareStatement(
                         "INSERT INTO audit_log (id, occurred_at, actor, action, detail) VALUES (?, ?, ?, ?, ?)")) {
@@ -83,8 +73,7 @@ public class AuditLogStore {
         }
     }
 
-    /** Every recorded entry, newest first -- {@code emptyList()} on the free/Developer tier (there
-     * is never anything to return, since {@link #record} never wrote anything). */
+    /** Every recorded entry, newest first. */
     public List<Entry> list() {
         List<Entry> entries = new ArrayList<>();
         try (Connection connection = borrow();

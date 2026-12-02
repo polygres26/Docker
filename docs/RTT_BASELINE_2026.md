@@ -1,5 +1,8 @@
 # RTT Baseline (2026-09-23)
 
+> **Warp has no license any more.** Sections below that mention a Developer license, its caps (25 connections, 3
+> instances, 3 backends) or `WARP_LICENSE_KEY` describe the builds measured on those dates.
+
 > **Benchmark currency** (Phase H, dating pass — see
 > [`COMPETITIVE_POSITIONING_ROADMAP.md`](COMPETITIVE_POSITIONING_ROADMAP.md)): this file is a
 > running, append-only dated log, not a single point-in-time report — every `##`/`###` section

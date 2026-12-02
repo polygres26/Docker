@@ -13,20 +13,10 @@ are both given. Where no limit exists in the code, that is stated explicitly rat
 
 ## 1. Real, code-derived capacity limits
 
-### 1.1 Developer-tier license caps
+### 1.1 Connections, instances and backends
 
-[`license/License.java:47-49`](../Warp/src/main/java/com/sayonora/warp/license/License.java):
-
-| Cap | Value | Enforced by |
-|---|---|---|
-| `DEVELOPER_MAX_CONNECTIONS` | 25 per instance | connection admission |
-| `DEVELOPER_MAX_INSTANCES` | 3 (cluster-wide) | `NodeRegistry`'s live-instance count at startup |
-| `DEVELOPER_MAX_BACKENDS` | 3 | `BackendRegistry`'s registered-backend count |
-
-Enterprise tier (a verifying license key) removes all three (`Integer.MAX_VALUE`, line 86) — "the
-only way to get Enterprise's uncapped limits is a key that verifies successfully right now" (the
-class's own comment, line 35). These are licensing ceilings, not engineering ones: the code has no
-separate hard architectural maximum beyond them.
+Warp puts no fixed cap on the number of client connections to its SQL frontends, of live instances in a cluster, or
+of registered backends. The practical limits are the pool sizes below and what the hosts and backends can carry.
 
 ### 1.2 Connection pooling
 
@@ -59,11 +49,10 @@ three distinct numbers, easy to conflate, kept separate here:
 | Window | Value | Purpose | Line |
 |---|---|---|---|
 | Heartbeat period | 10s | How often each instance writes its own `warp_nodes` row | `HEARTBEAT_PERIOD_SECONDS`, line 32 |
-| Liveness staleness | 30s | A node is reported "up" vs. "stale" in the admin UI/license check | line 221, 201 |
+| Liveness staleness | 30s | A node is reported "up" vs. "stale" in the admin UI and counted as live | `countLive`, `listAll` |
 | Row deletion sweep | 24h | Stale `warp_nodes` rows are deleted, not just marked stale | `STALE_ROW_MAX_AGE_SECONDS`, line 33 |
 
-**No documented minimum/recommended node count for HA exists in the code.** The only node-count
-constant is the licensing ceiling above (§1.1), not an HA recommendation — see
+**No documented minimum/recommended node count for HA exists in the code.** See
 [`WARP_GUIDE.md`](WARP_GUIDE.md) §4 for the actual failover mechanism (config-primary/standby),
 which doesn't require a specific node count so much as a standby target being configured.
 
@@ -179,7 +168,6 @@ across a rolling upgrade: an older node simply never reads the new field.
 
 ## Critical files (for whoever extends this document)
 
-- [`Warp/src/main/java/com/sayonora/warp/license/License.java`](../Warp/src/main/java/com/sayonora/warp/license/License.java) — capacity ceilings
 - [`Warp/src/main/java/com/sayonora/warp/core/BackendConnectionPools.java`](../Warp/src/main/java/com/sayonora/warp/core/BackendConnectionPools.java) / [`core/QosControlStage.java`](../Warp/src/main/java/com/sayonora/warp/core/QosControlStage.java) — pooling/QoS defaults
 - [`Warp/src/main/java/com/sayonora/warp/config/NodeRegistry.java`](../Warp/src/main/java/com/sayonora/warp/config/NodeRegistry.java) — heartbeat/staleness windows
 - [`Warp/src/main/java/com/sayonora/warp/config/ConfigStore.java`](../Warp/src/main/java/com/sayonora/warp/config/ConfigStore.java) — append-only config versioning, the basis of §3.1's rollback procedure

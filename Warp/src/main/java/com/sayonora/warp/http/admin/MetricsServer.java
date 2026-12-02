@@ -634,7 +634,7 @@ public final class MetricsServer {
                     response.setContentType("application/json; charset=utf-8");
                     response.getWriter().write(InterfaceRegistry.toJson(backendRegistry,
                             statsStage.sqlMetricsSnapshot().protocolCounts(),
-                            com.sayonora.warp.core.ConnectionLimiter.activeCount(),
+                            com.sayonora.warp.core.ActiveCalls.activeCount(),
                             policyConfigOrNull(configStore), enabledFirewallRuleCountOrZero(firewallRuleStore)).toString());
                     baseRequest.setHandled(true);
                     return;

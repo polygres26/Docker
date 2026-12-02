@@ -47,7 +47,7 @@ public final class RedisEmbedded implements AutoCloseable {
         for (int i = 0; i < a.length; i++) {
             a[i] = args.get(i).getBytes(StandardCharsets.UTF_8);
         }
-        Session s = new Session(store, registry, null, Runnable::run, () -> { });
+        Session s = new Session(store, registry, null, Runnable::run);
         s.authed = true;
         s.db = db;
         s.reroute();

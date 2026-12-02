@@ -588,7 +588,7 @@ function dataSyncLaunchPage() {
       '<div class="field"><label>Target Postgres connection</label><select><option>Prod Oracle 19c</option><option>Legacy MySQL</option></select></div>' +
       '<div class="field"><label>Source connection string</label><input class="mono" placeholder="mongodb://host:27017"></div>' +
       '<div class="field" style="margin-bottom:0;max-width:160px"><label>Parallelism</label><input value="1"></div>' +
-      '<div style="min-height:18px;font-size:12px;color:var(--muted);margin:10px 0 0">Parallelism &gt; 1 requires an Enterprise license &mdash; unlicensed installs run correctly, just serially.</div>' +
+      '<div style="min-height:18px;font-size:12px;color:var(--muted);margin:10px 0 0">Parallelism 1 runs serially, one partition at a time; higher values read partitions in parallel.</div>' +
       '<div style="margin-top:14px"><button type="button" class="btnPrimary" style="width:auto" onclick="mockStartMigration()">Start migration</button></div>' +
     '</div>' +
     '<div class="sectionTitle" style="margin-top:24px">Jobs launched from this DMS process</div>' +

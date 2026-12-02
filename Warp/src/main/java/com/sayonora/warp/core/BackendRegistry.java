@@ -286,10 +286,9 @@ public final class BackendRegistry {
     /** As the 3-arg overload, plus {@code staticExtraTargets} -- backends registered outside the
      * WARP_BACKENDS spec entirely (today: native-backend-mode targets like {@code mysql-native}/
      * {@code mssql-native}, one per protocol actually running in native mode). These bypass the
-     * WARP_TRUSTED_BACKEND_HOSTS check and the Developer-edition backend-count cap above, same as
-     * {@code defaultTarget} always has -- both are the operator's own single configured backend
-     * for that protocol, not an operator-supplied list of additional Postgres shards, which is
-     * what those two checks exist to gate. */
+     * WARP_TRUSTED_BACKEND_HOSTS check, same as {@code defaultTarget} always has -- both are the
+     * operator's own single configured backend for that protocol, not an operator-supplied list of
+     * additional Postgres shards, which is what that check exists to gate. */
     public static BackendRegistry fromConfig(String spec, String shardGroupSpec, BackendTarget defaultTarget,
             Map<String, BackendTarget> staticExtraTargets) {
         return fromConfig(spec, shardGroupSpec, null, defaultTarget, staticExtraTargets);
@@ -339,8 +338,8 @@ public final class BackendRegistry {
                 // fallback" rather than failing config parsing over it.
                 String fallbackName = parts.length > 3 && !parts[3].isBlank() ? parts[3].trim() : null;
                 // Optional 5th field: read replicas of this backend (see ReplicaSpec). They share
-                // this backend's credentials and are NOT registered backends, so they neither count
-                // against the license cap nor become routable targets. A malformed field drops that
+                // this backend's credentials and are NOT registered backends, so they never become
+                // routable targets. A malformed field drops that
                 // entry's replicas with a warning rather than failing the whole backend spec.
                 List<ReplicaSpec> entryReplicas = List.of();
                 if (parts.length > 4 && !parts[4].isBlank()) {
@@ -366,21 +365,6 @@ public final class BackendRegistry {
                     log.warn("backend registry: REFUSING to register backend '{}' ({}) -- its host is not in "
                             + "WARP_TRUSTED_BACKEND_HOSTS. This entry is skipped, not fatal; every other "
                             + "configured backend is unaffected.", name, url);
-                    continue;
-                }
-                // License-tier backend cap (see com.sayonora.warp.license.License#maxBackends) --
-                // checked against targets.size() BEFORE this entry, not after, so a spec with
-                // exactly the cap's worth of backends still registers all of them; the first entry
-                // past the cap is what gets skipped, same "skip this one entry, not fatal" pattern
-                // as the trusted-host check just above.
-                int maxBackends = com.sayonora.warp.license.License.current().maxBackends();
-                if (targets.size() >= maxBackends && !targets.containsKey(name)) {
-                    // Counts EVERY engine, DynamoDB/MongoDB connector backends included -- a
-                    // federated source is a backend like any other for licensing purposes.
-                    log.warn("license: REFUSING to register backend '{}' -- Developer edition is capped at {} "
-                            + "backends of any engine (see the Pricing section of the docs for Enterprise, which has "
-                            + "no backend limit). This entry is skipped, not fatal; every other configured "
-                            + "backend up to the cap is unaffected.", name, maxBackends);
                     continue;
                 }
                 // DynamoDB/MongoDB connector backends: parse the pseudo-URL's table/field config

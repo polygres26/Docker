@@ -15,13 +15,9 @@ import java.util.List;
  * throttle independently. One mechanism, two honest names for what it does depending on which
  * side you're protecting.
  *
- * <p>Always wrapped in by {@code MigrationJobRunner} for every job, at a rate that's either the
- * fixed free-tier default ({@code MigrationLicensing#DEFAULT_SOURCE_PROTECTION_EVENTS_PER_SECOND})
- * or a caller-supplied override, which requires Enterprise (see {@code
- * MigrationLicensing#requireEnterpriseForCustomThrottle}) -- so a free-tier migration is never
- * literally unthrottled, it's throttled at a generous default nobody would notice for a normal
- * migration size, while an Enterprise customer can raise, lower, or (by passing a very large
- * value) functionally disable the cap for a workload that genuinely needs it.
+ * <p>Always wrapped in by {@code MigrationJobRunner} for every job, at {@link
+ * #DEFAULT_SOURCE_PROTECTION_EVENTS_PER_SECOND} or a caller-supplied rate, so a migration is never
+ * literally unthrottled unless someone asks for a very large rate.
  *
  * <p>Classic token-bucket via a monotonic "next free instant," not a fixed-window counter (which
  * would allow a burst right at every window boundary) -- the same style rate limiter as {@code
@@ -30,6 +26,11 @@ import java.util.List;
  * partition/batch and doesn't need a second burst allowance layered on top.
  */
 public final class ThrottledSink implements Sink {
+
+    /** The rate used when a caller doesn't choose one. Generous enough that a normal migration
+     * (thousands to low millions of rows) never notices it, conservative enough that an accidental
+     * initial sync against a tiny production replica doesn't turn into a thundering herd. */
+    public static final double DEFAULT_SOURCE_PROTECTION_EVENTS_PER_SECOND = 2000.0;
 
     private final Sink delegate;
     private final double eventsPerSecond;

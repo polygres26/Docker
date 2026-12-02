@@ -1,7 +1,6 @@
 """An MCP endpoint created / extended / revoked through ONE Warp instance's admin API is honored by
 a SECOND instance sharing the same config database (warp_config + LISTEN/NOTIFY), including expiry
-evaluated on the second instance's own clock. Two real Warp subprocesses, one real Postgres (two
-live instances is within the Developer license's 3-instance cap). No mocks.
+evaluated on the second instance's own clock. Two real Warp subprocesses, one real Postgres. No mocks.
 """
 import os
 import time

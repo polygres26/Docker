@@ -49,8 +49,7 @@ name=url|user|password|fallback|replicaUrl~maxLagSeconds^replicaUrl2~maxLagSecon
 pg=jdbc:postgresql://p/db|app|secret||jdbc:postgresql://r1/db~5^jdbc:postgresql://r2/db~10|follow
 ```
 
-- Replicas reuse the primary's user and password, are **not** registered backends, and do not count
-  against the Developer-tier backend cap. The lag allowance is in **seconds** (decimals allowed, e.g.
+- Replicas reuse the primary's user and password and are **not** registered backends. The lag allowance is in **seconds** (decimals allowed, e.g.
   `0.5`), defaults to 5, and must be between 0 and **3600**; the server rejects anything else. `0` means
   "only when fully caught up". (Seconds, not milliseconds: MySQL, Oracle and SQL Server only report whole
   seconds, so a sub-second limit would be false precision there.)

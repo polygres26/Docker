@@ -8,12 +8,10 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.sayonora.migration.checkpoint.CdcCheckpointStore;
 import com.sayonora.migration.connectors.mongo.MongoSource;
-import com.sayonora.migration.core.MigrationLicensingTestSupport;
 import com.sayonora.migration.sink.WarpGrpcSink;
 import com.sayonora.migration.testsupport.WarpProcess;
 import com.sayonora.migration.testsupport.RealMongo;
 import com.sayonora.migration.testsupport.RealPostgres;
-import com.sayonora.warp.license.LicenseTier;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -22,8 +20,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.Callable;
 import org.bson.Document;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -39,25 +35,8 @@ import org.junit.jupiter.api.Test;
  * leadership and is the one that actually replicates a live post-snapshot write -- the other
  * worker exits as soon as its share of the initial sync is done, never touching the change feed
  * at all.
- *
- * <p>Forces {@link LicenseTier#ENTERPRISE} for the duration of this test class via {@link
- * MigrationLicensingTestSupport} -- {@link DistributedCoordinator} itself is the Enterprise-only
- * "real massively parallel way to move data" (see {@code MigrationLicensing}'s own javadoc), and
- * a genuine Enterprise license key can't be minted from this module's tests (it needs wire's
- * real, deliberately offline signing private key). This override is what lets the actual
- * distributed-coordination MECHANICS above still get full, real end-to-end coverage.
  */
 class DistributedCoordinatorIntegrationTest {
-
-    @BeforeEach
-    void forceEnterpriseTier() {
-        MigrationLicensingTestSupport.forceTier(LicenseTier.ENTERPRISE);
-    }
-
-    @AfterEach
-    void resetLicenseTier() {
-        MigrationLicensingTestSupport.reset();
-    }
 
     private static String customerDocJson(RealPostgres postgres, String idJson) throws Exception {
         try (Connection conn = DriverManager.getConnection(postgres.jdbcUrl(), postgres.username(), postgres.password());

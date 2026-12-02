@@ -572,7 +572,7 @@ def test_ttl_expiry_is_hidden_immediately_and_swept():
 
 
 def test_small_pool_is_not_starved_by_stalled_clients():
-    """Developer edition caps a Warp at 25 concurrent connections, so: 8 drivers that read one page and stall, plus 8 raw clients that ask for
+    """8 drivers that read one page and stall, plus 8 raw clients that ask for
     a multi-megabyte result and never read it (the server is blocked writing to their socket), all with WARP_POOL_MAX_SIZE=4. A pooled JDBC
     connection held across that client I/O would exhaust the pool and stall every other request."""
     w = L.CqlWarp(1, extra_env={"WARP_POOL_MAX_SIZE": "4"})

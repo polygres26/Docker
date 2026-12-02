@@ -12,8 +12,7 @@ import org.junit.jupiter.api.Test;
  * star-topology section header). {@code ParallelJoinChainIntegrationTest} in {@code
  * com.sayonora.warp.mcp} already proves the real, end-to-end 3-backend case (which IS a star, since
  * every 3-leaf spanning tree necessarily is one); this test instead proves the structural detection
- * itself in isolation, including the genuinely NON-star 4-leaf shape a real integration test can't
- * exercise in this environment (the Developer-edition license caps federation at 3 backends).
+ * itself in isolation, including the genuinely NON-star 4-leaf shape.
  */
 class StarTopologyDetectionTest {
 

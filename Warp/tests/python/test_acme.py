@@ -379,8 +379,8 @@ def test_bad_config_leaves_warp_running_plaintext(tmp_path):
         "ip address": ({"WARP_ACME_DOMAINS": "127.0.0.1"}, "IP addresses"),
     }
     for label, (extra, needle) in cases.items():
-        pg = RealPostgres()   # a dedicated Postgres per case: the Developer-license instance cap otherwise counts
-        env = base_env(tmp_path, fake, **extra)          # the previous case's still-fresh heartbeat row against this one
+        pg = RealPostgres()   # a dedicated Postgres per case, so one case's cluster state never reaches the next
+        env = base_env(tmp_path, fake, **extra)
         w = start_acme_warp(pg, env)
         try:
             assert requests.get(f"http://localhost:{w.metrics_port}/metrics", timeout=10).status_code in (200, 401)

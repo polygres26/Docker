@@ -1136,11 +1136,10 @@ runs the same store validation.
 | `GET /api/backends` | unchanged read endpoint, now also `backendSet` and `enabledStores` |
 
 Errors: 400 invalid request (no set, non-Postgres backend with stores, unknown store, Neo4j twice in
-one set, untrusted host, license cap), 404 unknown set/backend, 409 delete rules or duplicate name,
+one set, untrusted host), 404 unknown set/backend, 409 delete rules or duplicate name,
 502 the schema could not be created on that backend (nothing was saved). Passwords are never returned.
 
-**Limits.** The Developer license caps `WARP_BACKENDS` at 3 backends of any engine (`default` counts) and
-the API refuses to add a fourth; there is no workaround. When `WARP_BACKENDS` was unset, the first backend
+When `WARP_BACKENDS` was unset, the first backend
 you add makes the implicit `default` an explicit entry (this drops its `WARP_STANDBY_*` failover settings,
 and the response says so).
 
@@ -2110,8 +2109,7 @@ attribute. Message ids are increasing decimal strings, `publish_time` has micros
 messages with one short query for all streams with room, and writes them to the streams round-robin; acks and modacks from the client are single statements in the gRPC callback. Flow control is the
 client's `max_outstanding_messages` / `max_outstanding_bytes` (default 1,000 messages) against what the stream was sent and neither acknowledged nor expired, and gRPC's own `isReady()` backpressure;
 `stream_ack_deadline_seconds` (10-600) is the lease of what the stream receives. The first response carries `subscription_properties`. A client that disconnects without acknowledging leaves its
-messages leased until the deadline, then they are redelivered (with the same message id and a new ack id). The Developer edition's 25-connection cap applies to the SQL frontends and native gRPC only:
-pubsubwire streams are not counted (they would starve each other), so bound them with `WARP_PUBSUBWIRE_MAX_STREAMS`.
+messages leased until the deadline, then they are redelivered (with the same message id and a new ack id). Bound the number of open streams with `WARP_PUBSUBWIRE_MAX_STREAMS`.
 
 **Push** (`PsPush`). A scanner finds subscriptions with a `push_endpoint` and drains each in the background: leases up to 100 messages, POSTs each as the documented JSON envelope
 `{"message":{"data","attributes","messageId","message_id","publishTime","publish_time","orderingKey"},"subscription":"projects/../subscriptions/..","deliveryAttempt":n}` (`deliveryAttempt` with a dead letter
@@ -2594,7 +2592,7 @@ backend set of several members, against a full SQL Server, or against a SQL Serv
 backends always use per-statement pooled connections or the session's transaction map, so nothing is shared between
 backends. A session routed away from `default` never borrows a `default` connection for transactions (pinned by test).
 
-**Scale (100 backends).** The Developer license caps at 3 backends (Enterprise is unlimited); the resolver is two hash
+**Scale (100 backends).** The resolver is two hash
 probes plus a scan of the route list (tested: 10k resolutions across 100 backends / 10 sets in milliseconds).
 Per-backend Hikari pools are created lazily on first use and idle pools shrink to 0 connections
 (`minimumIdle=0`, `WARP_POOL_IDLE_TIMEOUT_MS`), but the worst case is `backends x WARP_POOL_MAX_SIZE` per Warp instance:
@@ -3505,9 +3503,7 @@ borrows one connection at its first statement and holds it until it disconnects;
 **Sizing.** `WARP_POOL_MAX_SIZE` (default 30) now bounds peak *concurrent work*, not connected clients: size it for
 (concurrent open transactions) + (sessions that pinned state) + (statements in flight), within Postgres's
 `max_connections`. Every pinned session is one connection removed from the shared set, so a fleet of `SET`-happy or
-`autocommit=false`-and-idle clients still needs a large pool. The Developer license caps **25 concurrent client
-connections per instance** regardless of pool size (Enterprise has no cap); multiplexing relieves the backend, not
-that cap.
+`autocommit=false`-and-idle clients still needs a large pool.
 
 **When the pool is exhausted** (every connection pinned or busy) a statement waits up to
 `WARP_POOL_CONNECT_TIMEOUT_MS` (default 5000) and then fails with an error in the client's own protocol that names
@@ -3733,9 +3729,7 @@ automatic mode.
 
 **Not supported / limits:** real InfluxDB backends; real-backend *write governance* beyond the
 credentials the operator registered (the firewall/QoS pipeline governs SQL types only); Kafka/
-Cassandra/Splunk data tools; `describe_backend` of Splunk lists only declared searches; a
-Developer-edition process registers at most 3 `WARP_BACKENDS` (the license cap), so `default` + two
-more; descriptions/endpoints are not yet editable in the admin web UI (API/config only).
+Cassandra/Splunk data tools; `describe_backend` of Splunk lists only declared searches; descriptions/endpoints are not yet editable in the admin web UI (API/config only).
 
 #### 8.5.3 HTTPS for MCP
 

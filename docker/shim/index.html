@@ -34,7 +34,6 @@
       <a href="/postgres-gateway/">Postgres Gateway</a>
       <a href="/mcp-postgres/">MCP</a>
       <a href="/docs/">Docs</a>
-      <a href="/#pricing">Pricing</a>
       <a href="/#faq">FAQ</a>
       <a href="/#contact">Contact</a>
     </div>
@@ -50,8 +49,7 @@
         built into Postgres itself</b> — <code>V$SESSION</code>, <code>DBMS_OUTPUT.PUT_LINE</code>,
         <code>sys.objects</code>, <code>GROUP_CONCAT</code> resolve natively, so migrated SQL that
         touches a vendor catalog view or built-in package doesn't have to be rewritten before it
-        runs against Postgres. An Enterprise feature — see <a href="#db-compat-pricing">pricing</a>
-        below.
+        runs against Postgres. Free for everyone: no license key, no limits.
       </p>
     </header>
 
@@ -82,8 +80,6 @@
           <li><a href="#db-compat-mysql">MySQL compatibility</a></li>
           <li class="otpGroup">SQL Server</li>
           <li><a href="#db-compat-sqlserver">SQL Server compatibility</a></li>
-          <li class="otpGroup">Pricing</li>
-          <li><a href="#db-compat-pricing">Pricing</a></li>
         </ul>
       </details>
 
@@ -183,45 +179,6 @@ SELECT SCOPE_IDENTITY();                     -- sys.scope_identity</code>
         package, or vendor function your application actually calls isn't listed above, that's
         the kind of gap worth raising — see <a href="/#contact">Contact</a>.
       </p>
-
-      <h3 class="subhead" id="db-compat-pricing">Pricing<a class="permalink" href="#db-compat-pricing" aria-label="Link to this section">#</a></h3>
-      <p class="rttNote">
-        The Shim is an <b>Enterprise</b> feature, starting at $5,000/year per
-        production deployment. A valid <code>WARP_LICENSE_KEY</code> — the same key that
-        unlocks Warp's own Enterprise tier and Ferry's parallel migration — is what
-        makes <code>orawire</code>/
-        <code>mywire</code>/<code>mssqlwire</code> issue <code>SET db_emulation = '...'</code> on
-        connect. On the free/Developer tier, a session still connects and runs ordinary SQL
-        normally; it just runs against plain, unmodified Postgres semantics, exactly as it would
-        if these extensions weren't installed at all — the unqualified <code>V$SESSION</code>/
-        <code>DBMS_OUTPUT.PUT_LINE</code>/<code>sys.objects</code>/MySQL-function-name resolution
-        above is what's gated, not the connection itself.
-      </p>
-      <div class="pricingGrid">
-        <div class="priceCard">
-          <h3>Free / Basic</h3>
-          <p class="priceTag">$0</p>
-          <p class="priceSub">A session still connects and runs ordinary SQL normally.</p>
-          <ul>
-            <li class="limit">No unqualified <code>V$</code>/<code>DBA_*</code>/<code>DBMS_*</code> resolution</li>
-            <li class="limit">No unqualified <code>sys.*</code>/T-SQL function resolution</li>
-            <li class="limit">No unqualified MySQL built-in function resolution</li>
-          </ul>
-        </div>
-        <div class="priceCard enterprise">
-          <h3>Enterprise</h3>
-          <p class="priceTag">$5,000 <small>/ year, starting</small></p>
-          <p class="priceSub">Per production deployment. For a migrated application that still calls vendor catalog objects or built-ins.</p>
-          <ul>
-            <li>Oracle: V$/GV$ views, DBA_*/USER_*/ALL_* views, 13 DBMS_*/UTL_* packages</li>
-            <li>MySQL: GROUP_CONCAT, DATE_FORMAT, SHOW COLUMNS/INDEX/VARIABLES, and more</li>
-            <li>SQL Server: sys.* catalog views, OBJECT_ID, SCOPE_IDENTITY, and more T-SQL functions</li>
-            <li>Enterprise support</li>
-          </ul>
-          <p class="rttNote" style="margin-top:12px;"><a href="/#contact">Schedule a Warp Architecture Review →</a></p>
-        </div>
-      </div>
-      <p class="pricingNote">Full comparison across Warp, Ferry, and Shim: <a href="/#pricing">Pricing overview →</a></p>
     </section>
 
     <footer>

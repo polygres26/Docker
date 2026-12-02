@@ -68,14 +68,12 @@ final class Session implements Runnable {
     private final ConcurrentLinkedQueue<Object> pushQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean pushing = new AtomicBoolean();
     private volatile boolean closed;
-    private final Runnable onClose;
 
-    Session(RedisStore store, Cmd.Registry registry, Socket socket, Executor pushExecutor, Runnable onClose) {
+    Session(RedisStore store, Cmd.Registry registry, Socket socket, Executor pushExecutor) {
         this.store = store;
         this.registry = registry;
         this.socket = socket;
         this.pushExecutor = pushExecutor;
-        this.onClose = onClose;
         this.id = store.clientIds.incrementAndGet();
         this.authed = store.password() == null;
         this.hosts = store.backends().defaultHosts();
@@ -190,7 +188,6 @@ final class Session implements Runnable {
         } catch (IOException ignored) {
             // already closed
         }
-        onClose.run();
     }
 
     /** Terminates the connection from another thread (CLIENT KILL). */

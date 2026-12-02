@@ -1,38 +1,21 @@
 package com.sayonora.dms.http.auth;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sayonora.dms.core.DmsLicensingTestSupport;
-import com.sayonora.warp.license.LicenseTier;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class SsoAuthTest {
 
     private static final byte[] SECRET = "test-shared-secret-32-bytes-long!".getBytes(StandardCharsets.UTF_8);
 
-    @AfterEach
-    void resetOverride() {
-        DmsLicensingTestSupport.reset();
-    }
-
     @Test
-    void freeTierRefusesToConstruct() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
-        IllegalStateException e = assertThrows(IllegalStateException.class, () -> new SsoAuth(SECRET, null));
-        assertTrue(e.getMessage().contains("WARP_LICENSE_KEY"));
-    }
-
-    @Test
-    void enterpriseVerifiesAGenuineTokenAndRejectsATamperedOne() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.ENTERPRISE);
+    void verifiesAGenuineTokenAndRejectsATamperedOne() {
         SsoAuth sso = new SsoAuth(SECRET, "my-issuer");
 
         String good = mintToken(SECRET, "alice@example.com", "my-issuer", Instant.now().plusSeconds(3600));
@@ -46,8 +29,7 @@ class SsoAuthTest {
     }
 
     @Test
-    void enterpriseRejectsExpiredAndWrongIssuerTokens() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.ENTERPRISE);
+    void rejectsExpiredAndWrongIssuerTokens() {
         SsoAuth sso = new SsoAuth(SECRET, "my-issuer");
 
         String expired = mintToken(SECRET, "alice@example.com", "my-issuer", Instant.now().minusSeconds(60));

@@ -188,20 +188,14 @@ public final class CqlWireServer {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 client.setTcpNoDelay(true);
                 if (!gate.acceptTcp(client)) {
                     continue;
                 }
-                gated = true;
-                sessions.execute(sniff.wrap(client, s -> new CqlSession(this, s, gate::release), gate::release));
-                gated = false;
+                sessions.execute(sniff.wrap(client, s -> new CqlSession(this, s)));
             } catch (Exception e) {
                 log.warn("cqlwire: dropping a connection that could not be served: {}", e.toString());
-                if (gated) {
-                    gate.release();
-                }
                 try {
                     client.close();
                 } catch (IOException ignored) {

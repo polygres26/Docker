@@ -13,8 +13,7 @@ import org.junit.jupiter.api.Test;
  * hash/consistent-hash "backends" field name a {@link BackendRegistry} backend GROUP instead of
  * (or alongside) individual backend names -- see {@link RouterStage#expandBackendSets}. Backends
  * are registered via {@code staticExtraTargets} (bypassing {@code BackendRegistry.fromConfig}'s
- * spec-parsing path entirely, WARP_TRUSTED_BACKEND_HOSTS checks and Developer-edition backend cap
- * included) purely so this test can freely register five DIFFERENT-engine backends -- Postgres,
+ * spec-parsing path entirely, WARP_TRUSTED_BACKEND_HOSTS checks included) purely so this test can freely register five DIFFERENT-engine backends -- Postgres,
  * Oracle, MySQL, SQL Server, and MongoDB -- the exact scenario a "group my backends" feature
  * exists for, without the count itself becoming what the test is actually about.
  */

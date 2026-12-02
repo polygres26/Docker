@@ -212,12 +212,6 @@ public final class WireTls {
     public record Sniff(Mode mode, TlsProvider provider) {
         /** Session runnable that first decides plaintext vs TLS, then runs the real session on the resulting socket. */
         public Runnable wrap(Socket raw, java.util.function.Function<Socket, Runnable> sessionFactory) {
-            return wrap(raw, sessionFactory, () -> {
-            });
-        }
-
-        /** As {@link #wrap(Socket, java.util.function.Function)}; {@code onDrop} runs when no session was started. */
-        public Runnable wrap(Socket raw, java.util.function.Function<Socket, Runnable> sessionFactory, Runnable onDrop) {
             return () -> {
                 Socket s;
                 try {
@@ -229,13 +223,10 @@ public final class WireTls {
                     } catch (IOException ignored) {
                         // gone
                     }
-                    onDrop.run();
                     return;
                 }
                 if (s != null) {
                     sessionFactory.apply(s).run();
-                } else {
-                    onDrop.run();
                 }
             };
         }

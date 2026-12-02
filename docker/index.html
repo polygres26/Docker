@@ -44,24 +44,12 @@
       "description": "Warp is the intelligent database gateway -- one control point for every workload against Postgres, Oracle, MySQL, or SQL Server. Different protocols, same policies. It connects any client protocol -- Postgres, MySQL, Oracle, SQL Server, MongoDB, DynamoDB, Amazon SQS, OpenSearch, InfluxDB, GraphDB (Neo4j), gRPC, and MCP -- to a single real backend database of your choice, unmodified, with live semantic execution translation (protocol to SQL/API semantics to that backend's own execution), not just protocol framing. Use it in front of the database you already run, or as the on-ramp to modernizing onto Postgres. Organized around five capabilities: Connect (twelve client protocols, one backend), Protect (SQL firewall, connection ACL, authentication, row-level security), Control (QoS admission control, routing, sharding, planned/unplanned failover), Accelerate (Mach -- one distributed cache shared across PostgreSQL/MySQL/Oracle/SQL Server/gRPC/MCP -- and rollups), and Observe (native per-protocol error translation, Prometheus/OTEL export, audit log). Admin SSO (Okta/Entra ID) with read-vs-write roles is included.",
       "url": "https://sayonora.com/warp/",
       "image": "https://sayonora.com/assets/og-image.png",
-      "offers": [
-        {
-          "@type": "Offer",
-          "name": "Developer",
-          "price": "0",
-          "priceCurrency": "USD",
-          "description": "Free forever, every protocol and feature enabled, capped at 25 concurrent connections per instance, 3 instances, and 3 Postgres backends -- evaluation and development use, not licensed for commercial production.",
-          "url": "https://sayonora.com/#pricing"
-        },
-        {
-          "@type": "Offer",
-          "name": "Enterprise",
-          "price": "15000",
-          "priceCurrency": "USD",
-          "description": "Starting at $15,000/year per production deployment/cluster. Everything in Developer, production-scale connections, multi-instance deployments, multiple database backends, licensed for commercial production use, with enterprise support.",
-          "url": "https://sayonora.com/#pricing"
-        }
-      ],
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "description": "Free for everyone: every protocol and feature, no license key, no limits. MIT licensed."
+      },
       "softwareHelp": "https://sayonora.com/docs/"
     },
     {
@@ -71,17 +59,12 @@
       "operatingSystem": "Linux, macOS, Windows (Docker)",
       "description": "A rules-based (not LLM-generated) migration-difficulty assessor for moving an Oracle, MySQL, MariaDB, or SQL Server database to Postgres -- scores difficulty, breaks down what drives the score, and recommends Postgres sizing. Reproducible: running it twice against the same database gives the same answer.",
       "url": "https://sayonora.com/ferry/",
-      "offers": [
-        { "@type": "Offer", "name": "Developer", "price": "0", "priceCurrency": "USD" },
-        {
-          "@type": "Offer",
-          "name": "Enterprise",
-          "price": "7500",
-          "priceCurrency": "USD",
-          "description": "Starting at $7,500/year per migration environment.",
-          "url": "https://sayonora.com/#pricing"
-        }
-      ]
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "description": "Free for everyone: no license key, no limits."
+      }
     },
     {
       "@type": "SoftwareApplication",
@@ -90,17 +73,12 @@
       "operatingSystem": "Linux, macOS, Windows (Docker)",
       "description": "Postgres extensions (pg_oracle/pg_mysql/pg_sqlserver) that resolve real Oracle/SQL Server/MySQL catalog objects and built-in functions -- V$SESSION, DBMS_OUTPUT, sys.objects, GROUP_CONCAT -- natively inside stock Postgres.",
       "url": "https://sayonora.com/shim/",
-      "offers": [
-        { "@type": "Offer", "name": "Free / Basic", "price": "0", "priceCurrency": "USD" },
-        {
-          "@type": "Offer",
-          "name": "Enterprise",
-          "price": "5000",
-          "priceCurrency": "USD",
-          "description": "Starting at $5,000/year per production deployment.",
-          "url": "https://sayonora.com/#pricing"
-        }
-      ]
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "description": "Free for everyone: no license key, no limits."
+      }
     },
     {
       "@type": "Organization",
@@ -128,7 +106,6 @@
       <a href="#warp">Warp</a>
       <a href="#ferry">Ferry</a>
       <a href="#shim">Shim</a>
-      <a href="#pricing">Pricing</a>
       <a href="/mcp-postgres/">MCP</a>
       <a href="#faq">FAQ</a>
       <a href="#contact">Contact</a>
@@ -353,49 +330,14 @@
     </section>
 
 
-    <section class="tool" id="pricing">
+    <section class="tool" id="free">
       <div class="kicker">
         <span class="num">04</span>
       </div>
-      <h2>Pricing</h2>
+      <h2>Free for everyone</h2>
       <p class="lede">
-        Same Warp, same protocols, same capabilities — Developer and Enterprise differ on
-        scale and commercial rights, not features. Nothing that makes Warp what it is —
-        SQL translation, the firewall, sharding, QoS, caching, HA/failover — is held back for a
-        paid tier: an evaluation on Developer proves the exact architecture you'd run in
-        production.
-      </p>
-
-      <div class="rttTableWrap">
-        <table class="rttTable">
-          <thead>
-            <tr><th>Product</th><th>Developer</th><th>Enterprise starting price</th><th>Pricing metric</th></tr>
-          </thead>
-          <tbody>
-            <tr><td>Warp</td><td>Free</td><td>$15,000/year</td><td>per production deployment/cluster</td></tr>
-            <tr><td>Ferry</td><td>Free</td><td>$7,500/year</td><td>per migration environment</td></tr>
-            <tr><td>Shim</td><td>Free / Basic</td><td>$5,000/year</td><td>per production deployment</td></tr>
-            <tr><td>Sayonora Platform</td><td>Free (dev)</td><td>$20,000/year</td><td>bundle of all three</td></tr>
-            <tr><td>Sayonora Enterprise</td><td>—</td><td>Custom — starting around $75,000/year</td><td>Organization-wide licensing for larger database estates and migration programs</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="pricingNote">
-        <b>Sayonora Platform</b> bundles Warp, Ferry, and Shim
-        under one license at a discount to buying all three separately.
-        <b>Sayonora Enterprise</b> is organization-wide licensing for larger database estates
-        and migration programs — scope (how many deployments and migration environments, across
-        which products) negotiated directly rather than metered per unit. Starting prices above are exactly that — a
-        starting point for the smallest real production footprint each product is sold against;
-        talk to us for a quote on yours.
-        <a href="#contact">Schedule a Warp Architecture Review →</a>
-      </p>
-
-      <p class="rttNote">
-        Full Developer vs. Enterprise breakdowns, price cards, and what each tier unlocks:
-        <a href="/warp/#pricing">Warp →</a>,
-        <a href="/ferry/#pricing">Ferry →</a>,
-        <a href="/shim/#db-compat-pricing">Shim →</a>.
+        Warp, Ferry, and Shim are free for everyone, with every feature included: no license
+        key, no editions, no limits. Warp is released under the MIT license.
       </p>
     </section>
 
@@ -413,7 +355,7 @@
         <li><span class="uc-body"><span class="uc-title">Does Warp cache query results?</span><span class="uc-desc">Yes — two tiers, both shared, neither a per-protocol silo. Arbitrary opted-in <code>SELECT</code> results: PostgreSQL, MySQL, Oracle, SQL Server, gRPC, and MCP all read the same cache. Exact primary-key point lookups (<code>GetItem</code>, <code>find</code> by <code>_id</code>, SQL <code>WHERE pk = ?</code>): DynamoDB and MongoDB each share that entry with any SQL client reading the same physical table too — see the demo above. Invalidation is automatic in both tiers. <a href="/warp/#cache-vs-round-trip">Learn more →</a></span></span></li>
         <li><span class="uc-body"><span class="uc-title">Does Warp use AI for anything beyond MCP?</span><span class="uc-desc">Yes — ten features where Warp itself calls an LLM at a specific pipeline point, from self-healing query repair and firewall-rule drafting to natural-language querying and schema documentation. Every one keeps the same split: a deterministic decision stays deterministic, the LLM only phrases, drafts, or judges, and nothing it produces is ever applied or executed without a check. <a href="/warp/#ai-features">See all ten →</a></span></span></li>
         <li><span class="uc-body"><span class="uc-title">What security features does Warp actually have wired in?</span><span class="uc-desc">SQL firewall, connection ACL, QoS, authentication, TLS, secrets management, and admin auth — each scoped honestly. <a href="/warp/#security">Learn more →</a></span></span></li>
-        <li><span class="uc-body"><span class="uc-title">Is Warp free to use?</span><span class="uc-desc">Yes — Developer is free forever with every protocol and feature enabled, capped on scale. See Pricing above.</span></span></li>
+        <li><span class="uc-body"><span class="uc-title">Is Warp free to use?</span><span class="uc-desc">Yes — free for everyone, with every protocol and feature included: no license key, no limits. Warp is released under the MIT license.</span></span></li>
         <li><span class="uc-body"><span class="uc-title">Is Ferry's migration score generated by an LLM?</span><span class="uc-desc">No — it's rules-based and reproducible: the same database gives the same score every time.</span></span></li>
       </ul>
     </section>
@@ -517,7 +459,7 @@
         {
           "@type": "Question",
           "name": "Is Warp free to use?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes -- the Developer edition is free forever with every protocol and every feature enabled, capped at 25 concurrent connections per instance, 3 instances, and 3 Postgres backends, for evaluation and development use." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes -- free for everyone, with every protocol and every feature included: no license key, no limits. Warp is released under the MIT license." }
         },
         {
           "@type": "Question",

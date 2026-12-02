@@ -614,8 +614,7 @@ BORROW = {  # verified against the source + observed pool gauges
 # ---------------------------------------------------------------------------------------------
 def log_counts(stack):
     log = stack.warp_log()
-    return {"license_rejects": log.count("license: rejecting connection"),
-            "listener_died": len(re.findall(r"wire listener on port \d+ failed", log)),
+    return {"listener_died": len(re.findall(r"wire listener on port \d+ failed", log)),
             "pool_timeouts": log.count("Connection is not available, request timed out")}
 
 
@@ -1150,10 +1149,10 @@ def test_committed_or_finished_transaction_releases(mux_stack, proto):
         cl2.close()
 
 
-# ---- (b) 25 concurrent clients (Developer cap) sharing a pool of 2 -------------------------------------------
+# ---- (b) 25 concurrent clients sharing a pool of 2 -----------------------------------------------------------
 @pytest.mark.parametrize("proto", MUX_PROTOS)
 def test_25_concurrent_clients_share_pool_of_two(mux_stack, proto):
-    time.sleep(3.0)  # let the previous test's sockets finish closing on the Warp side (25-connection license cap)
+    time.sleep(3.0)  # let the previous test's sockets finish closing on the Warp side
     n = 25
     barrier = threading.Barrier(n)
     results, errors = [None] * n, []
@@ -1171,8 +1170,8 @@ def test_25_concurrent_clients_share_pool_of_two(mux_stack, proto):
         cl = None
         try:
             barrier.wait(timeout=60)
-            # FreeTDS (pymssql) resolves "localhost" to ::1 AND 127.0.0.1 and briefly opens both sockets, which the
-            # Developer 25-connection gate counts; a few tens of ms of stagger keeps 25 concurrent clients under it.
+            # FreeTDS (pymssql) resolves "localhost" to ::1 AND 127.0.0.1 and briefly opens both sockets, so start the
+            # clients a few tens of ms apart.
             time.sleep(i * 0.03)
             t0 = time.time()
             cl = mux_client(mux_stack, proto)
@@ -1584,7 +1583,7 @@ def rls_stack():
 
 
 class TestRlsIdentityIsolation:
-    """One class = one Warp instance that lives only for these tests (the Developer license caps live instances)."""
+    """One class = one Warp instance that lives only for these tests."""
 
     def test_rls_identity_does_not_leak_between_clients_on_one_physical_connection(self, rls_stack):
         alice = SqlClient(rls_stack, "pg", user="alice", password="alicepw")

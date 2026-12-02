@@ -5,7 +5,6 @@ import com.sayonora.dms.core.ConnectionStore;
 import com.sayonora.migration.checkpoint.CdcCheckpointStore;
 import com.sayonora.migration.checkpoint.DeadLetterStore;
 import com.sayonora.migration.coordinator.Coordinator;
-import com.sayonora.migration.core.MigrationLicensing;
 import com.sayonora.migration.sink.WarpGrpcSink;
 import com.sayonora.migration.sink.ResilientSink;
 import com.sayonora.migration.sink.ThrottledSink;
@@ -33,12 +32,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Deliberately runs a single-process {@link Coordinator}, never {@code DistributedCoordinator}
  * -- launching a FLEET of separate worker processes from one HTTP request handler in one Advisor
- * process doesn't fit "click Start in a browser" the way a single in-process coordinator does,
- * and {@code DistributedCoordinator} is the Enterprise-only feature anyway (see {@code
- * MigrationLicensing}'s own javadoc in sayonora-migration) -- a free-tier Advisor container
- * launching migrations through this class gets exactly the free-tier behavior for free: {@link
- * Coordinator} itself already clamps {@code parallelism} to {@code 1} without a valid
- * {@code WARP_LICENSE_KEY}, with zero special-casing needed here.
+ * process doesn't fit "click Start in a browser" the way a single in-process coordinator does.
  *
  * <p>In-memory job registry, not persisted -- an Advisor restart loses the run history (though
  * not the migration's own progress: that lives in the target Postgres's own bookkeeping tables,
@@ -88,7 +82,6 @@ public final class MigrationJobRunner {
     });
 
     public JobState start(MigrationJobRequest request) {
-        MigrationLicensing.requireCapacityForAnotherConcurrentJob((int) countRunningJobs());
         MigrationConnectorType type = parseConnectorType(request.connectorType);
         Optional<ConnectionRecord> target = connectionStore.get(request.targetConnectionId);
         if (target.isEmpty()) {
@@ -100,9 +93,6 @@ public final class MigrationJobRunner {
         requireNonBlank(request.warpGrpcPassword, "warpGrpcPassword");
         if (request.warpGrpcPort <= 0) {
             throw new IllegalArgumentException("warpGrpcPort must be a positive port number");
-        }
-        if (request.maxEventsPerSecond != null) {
-            MigrationLicensing.requireEnterpriseForCustomThrottle();
         }
 
         // Built (and any exception from a malformed sourceConfig) happens on the CALLING thread --
@@ -118,14 +108,6 @@ public final class MigrationJobRunner {
 
         executor.submit(() -> runJob(state, built, targetConnection, request));
         return state;
-    }
-
-    /** Count of jobs this registry still considers RUNNING, for {@link
-     * MigrationLicensing#requireCapacityForAnotherConcurrentJob} -- deliberately recomputed from
-     * {@link JobState#status} rather than tracked as a separate counter, since {@code status} is
-     * the single source of truth {@code runJob}'s {@code finally} block already updates. */
-    private long countRunningJobs() {
-        return jobs.values().stream().filter(j -> "RUNNING".equals(j.status)).count();
     }
 
     public List<JobState> list() {
@@ -163,17 +145,10 @@ public final class MigrationJobRunner {
 
             try (WarpGrpcSink grpcSink = new WarpGrpcSink(request.warpGrpcHost, request.warpGrpcPort,
                     request.warpGrpcUser, request.warpGrpcPassword)) {
-                // Free/Developer tier: write straight to gRPC, no retry/dead-letter wrapper -- a
-                // failed write is immediately fatal to the run (see MigrationLicensing's own
-                // javadoc on why this is honest, not degraded: the pre-ResilientSink behavior
-                // every connector already had). Enterprise: wrap in ResilientSink as before.
-                Sink baseSink = MigrationLicensing.resilientRetryAndDeadLetterAllowed()
-                        ? new ResilientSink(grpcSink, deadLetters, 5, 1000)
-                        : grpcSink;
-                // Always throttled -- request.maxEventsPerSecond was already validated (Enterprise
-                // required to set it at all) back in start(), on the calling thread.
+                // A failed write is retried and then dead-lettered; every job is throttled.
+                Sink baseSink = new ResilientSink(grpcSink, deadLetters, 5, 1000);
                 double rate = request.maxEventsPerSecond != null ? request.maxEventsPerSecond
-                        : MigrationLicensing.DEFAULT_SOURCE_PROTECTION_EVENTS_PER_SECOND;
+                        : ThrottledSink.DEFAULT_SOURCE_PROTECTION_EVENTS_PER_SECOND;
                 Sink sink = new ThrottledSink(baseSink, rate);
                 new Coordinator(built.source(), sink, checkpoints, request.parallelism).run();
             }

@@ -142,19 +142,13 @@ public final class AmqpWireServer {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 if (!gate.acceptTcp(client)) {
                     continue;
                 }
-                gated = true;
-                sessions.execute(new AmqpConnection(this, broker, client, gate::release));
-                gated = false;
+                sessions.execute(new AmqpConnection(this, broker, client));
             } catch (Exception e) {
                 log.warn("amqpwire: dropping a connection that could not be served: {}", e.toString());
-                if (gated) {
-                    gate.release();
-                }
                 try {
                     client.close();
                 } catch (IOException ignored) {

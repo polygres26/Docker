@@ -223,20 +223,14 @@ public final class KafkaWireServer {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 client.setTcpNoDelay(true);
                 if (!gate.acceptTcp(client)) {
                     continue;
                 }
-                gated = true;
-                sessions.execute(new KafkaSession(this, client, gate::release));
-                gated = false;
+                sessions.execute(new KafkaSession(this, client));
             } catch (Exception e) {
                 log.warn("kafkawire: dropping a connection that could not be served: {}", e.toString());
-                if (gated) {
-                    gate.release();
-                }
                 try {
                     client.close();
                 } catch (IOException ignored) {
