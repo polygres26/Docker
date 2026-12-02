@@ -37,7 +37,8 @@ class OrawirePlSqlPolicyWireTest {
 
     private static final RecordingOracle ORACLE = new RecordingOracle()
             .procedure("touch_orders", 1)
-            .procedure("purge_orders", 1);
+            .procedure("purge_orders", 1)
+            .procedure("count_orders", "IN", "OUT");
 
     private static final FirewallStage FIREWALL = new FirewallStage(List.of());
     private static final AccessControlStage ACCESS = new AccessControlStage(AccessPolicy.EMPTY);
@@ -106,6 +107,56 @@ class OrawirePlSqlPolicyWireTest {
         }
         assertEquals(2, ORACLE.executed().size(), ORACLE.executed().toString());
         assertTrue(ORACLE.executed().get(0).contains("touch_orders"), ORACLE.executed().toString());
+    }
+
+    // A re-execute carries a cursor id and bind values only. Warp had not remembered the block's cursor, so it
+    // searched the request for SQL, found it in the bind value and ran that.
+    @Test
+    void reexecutingACallRunsTheCallAgainAndNeverItsBindValue() throws Exception {
+        try (Connection conn = orawire.connect(); CallableStatement cs = conn.prepareCall("{call touch_orders(?)}")) {
+            for (String value : List.of("1", "DELETE FROM invoices", "x DROP TABLE invoices")) {
+                cs.setString(1, value);
+                cs.execute();
+            }
+        }
+        assertEquals(java.util.Collections.nCopies(3, "BEGIN touch_orders(:1); END;"), ORACLE.executed());
+    }
+
+    @Test
+    void aCallWithAnOutParameterCanBeReexecuted() throws Exception {
+        try (Connection conn = orawire.connect(); CallableStatement cs = conn.prepareCall("{call count_orders(?, ?)}")) {
+            cs.registerOutParameter(2, java.sql.Types.NUMERIC);
+            for (int i = 0; i < 3; i++) {
+                cs.setInt(1, i);
+                cs.execute();
+            }
+        }
+        assertEquals(3, ORACLE.executed().size(), ORACLE.executed().toString());
+    }
+
+    @Test
+    void aRuleAddedAfterTheFirstExecuteAppliesToTheNextOne() throws Exception {
+        try (Connection conn = orawire.connect(); CallableStatement cs = conn.prepareCall("{call touch_orders(?)}")) {
+            cs.setInt(1, 1);
+            cs.execute();
+            FIREWALL.reloadRules(List.of(new FirewallStage.Rule(3, 10, FirewallStage.Action.DENY, null, null,
+                    Pattern.compile("touch_"), "touching is closed")));
+            SQLException e = assertThrows(SQLException.class, cs::execute);
+            assertTrue(e.getMessage().contains("touching is closed"), e.getMessage());
+        }
+        assertEquals(1, ORACLE.executed().size(), ORACLE.executed().toString());
+    }
+
+    @Test
+    void reexecutingARefusedCallIsRefusedAgain() throws Exception {
+        try (Connection conn = orawire.connect(); CallableStatement cs = conn.prepareCall("{call purge_orders(?)}")) {
+            for (String value : List.of("1", "DELETE FROM invoices")) {
+                cs.setString(1, value);
+                SQLException e = assertThrows(SQLException.class, cs::execute);
+                assertTrue(e.getMessage().contains("no purge routines"), e.getMessage());
+            }
+        }
+        assertEquals(List.of(), ORACLE.executed());
     }
 
     @Test

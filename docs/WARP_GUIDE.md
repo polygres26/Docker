@@ -226,6 +226,7 @@ wrote it. It asks the SQL firewall and access control first, and runs only the b
 | Relay | Not inspected: raw byte relay (§8.1.1) | — |
 
 A comment or a label in front does not make a block an ordinary statement; it is held to the same rules.
+Every execution is checked, re-executions of the same `CallableStatement` included.
 `BEGIN warp_invalidate(...); END;` is answered by Warp itself (§8.2.1).
 
 - **Firewall.** Rules apply to the block's text. To block a procedure, use `sql_pattern` (for example

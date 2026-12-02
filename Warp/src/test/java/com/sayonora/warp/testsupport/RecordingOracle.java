@@ -32,11 +32,13 @@ public final class RecordingOracle {
 
     /** Declares a procedure with the given number of {@code NUMBER} IN parameters. */
     public RecordingOracle procedure(String name, int inParams) {
-        List<Arg> args = new ArrayList<>();
-        for (int i = 0; i < inParams; i++) {
-            args.add(new Arg("IN", "NUMBER"));
-        }
-        procedures.put(name.toUpperCase(Locale.ROOT), args);
+        return procedure(name, java.util.Collections.nCopies(inParams, "IN").toArray(String[]::new));
+    }
+
+    /** Declares a procedure with one {@code NUMBER} parameter per direction ({@code IN}, {@code OUT}, {@code IN/OUT}). */
+    public RecordingOracle procedure(String name, String... directions) {
+        procedures.put(name.toUpperCase(Locale.ROOT),
+                java.util.Arrays.stream(directions).map(d -> new Arg(d, "NUMBER")).toList());
         return this;
     }
 

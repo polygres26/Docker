@@ -1880,7 +1880,7 @@ public final class RequestLoop {
                         expectedBindCount);
             }
 
-            openCursorId = nextCursorId++;
+            openBlockCursor(request);
             ResponseWriter.writeSuccessEnd(w, 0, openCursorId, callNumber);
         }
         return true;
@@ -1977,9 +1977,21 @@ public final class RequestLoop {
                 ResponseWriter.writeOutBindValues(w, List.of(outColumn), new Object[] { outValue }, args.size());
             }
 
-            openCursorId = nextCursorId++;
+            openBlockCursor(request);
             ResponseWriter.writeSuccessEnd(w, 0, openCursorId, callNumber);
         }
+    }
+
+    /**
+     * Hands the client a cursor id for a block it just ran. A client re-executes a statement by that id and
+     * new bind values alone, so the text has to be remembered: a request naming an unknown cursor is taken
+     * for one whose layout the field reader cannot follow, and its bytes are scanned for SQL ({@link
+     * ExecuteRequestReader#readByScanningForSql}) -- which found it in a bind value and ran that.
+     */
+    private void openBlockCursor(ExecuteRequest request) {
+        openCursorId = nextCursorId++;
+        statementSignatures.put(openCursorId, new StatementSignature(request.sqlText,
+                request.bindParams.stream().mapToInt(b -> b.oraTypeNum).toArray()));
     }
 
     /** A PL/SQL block as the pipeline's policy and cache stages see it. */

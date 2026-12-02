@@ -111,6 +111,26 @@ class OrawireShimPlSqlPolicyTest {
         }
     }
 
+    @Test
+    void reexecutingAShimBuiltinRunsItAgainAndNeverItsBindValue() throws Exception {
+        FIREWALL.reloadRules(List.of());
+        try (Connection conn = orawire.connect()) {
+            try (CallableStatement cs = conn.prepareCall("{call dbms_output.put_line(?)}")) {
+                for (String value : List.of("hello", "DELETE FROM secret_orders", "again")) {
+                    cs.setString(1, value);
+                    cs.execute();
+                }
+            }
+            try (CallableStatement cs = conn.prepareCall("{? = call dbms_random.value}")) {
+                cs.registerOutParameter(1, Types.NUMERIC);
+                cs.execute();
+                cs.execute();
+                assertTrue(cs.getDouble(1) < 1.0);
+            }
+        }
+        assertSecretOrdersUntouched();
+    }
+
     // These used to be answered with success after running only the first call: the rest was silently dropped.
     @Test
     void aBlockHoldingMoreThanTheBuiltinCallIsRefused() throws Exception {
