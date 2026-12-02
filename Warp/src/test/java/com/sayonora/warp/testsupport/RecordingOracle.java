@@ -76,6 +76,9 @@ public final class RecordingOracle {
 
     private <T extends java.sql.Statement> T statement(Class<T> type, String preparedSql) {
         return proxy(type, (method, args) -> {
+            if (method.equals("getGeneratedKeys")) {
+                return proxy(ResultSet.class, (m, a) -> null); // empty: next() is false
+            }
             if (method.startsWith("execute")) {
                 executed.add(args != null && args.length > 0 && args[0] instanceof String sql ? sql : preparedSql);
             }

@@ -21,6 +21,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -32,9 +33,16 @@ import java.util.function.Supplier;
 public final class InProcessOrawire implements AutoCloseable {
 
     private final ServerSocket server;
+    private final AtomicReference<RequestLoop> latestSession;
 
-    private InProcessOrawire(ServerSocket server) {
+    private InProcessOrawire(ServerSocket server, AtomicReference<RequestLoop> latestSession) {
         this.server = server;
+        this.latestSession = latestSession;
+    }
+
+    /** How many cursors the most recently logged-in session is keeping a statement for. */
+    public int openCursors() {
+        return latestSession.get().openCursorCount();
     }
 
     /**
@@ -45,12 +53,13 @@ public final class InProcessOrawire implements AutoCloseable {
             Supplier<LazyPooledConnection> postgres, Supplier<LazyPooledConnection> oracle) throws IOException {
         ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         BackendRegistry registry = BackendRegistry.fromConfig(null, null);
+        AtomicReference<RequestLoop> latestSession = new AtomicReference<>();
         Thread accept = new Thread(() -> {
             while (!server.isClosed()) {
                 try {
                     Socket client = server.accept();
                     Thread session = new Thread(() -> serve(client, options, stages, registry,
-                            postgres.get(), oracle == null ? null : oracle.get()), "in-process-orawire-session");
+                            postgres.get(), oracle == null ? null : oracle.get(), latestSession), "in-process-orawire-session");
                     session.setDaemon(true);
                     session.start();
                 } catch (IOException closed) {
@@ -60,11 +69,12 @@ public final class InProcessOrawire implements AutoCloseable {
         }, "in-process-orawire-accept");
         accept.setDaemon(true);
         accept.start();
-        return new InProcessOrawire(server);
+        return new InProcessOrawire(server, latestSession);
     }
 
     private static void serve(Socket client, ServerOptions options, List<PipelineStage> stages,
-            BackendRegistry registry, LazyPooledConnection postgres, LazyPooledConnection oracle) {
+            BackendRegistry registry, LazyPooledConnection postgres, LazyPooledConnection oracle,
+            AtomicReference<RequestLoop> latestSession) {
         try (Socket socket = client; postgres; oracle) {
             TnsPacketReader reader = new TnsPacketReader(socket.getInputStream());
             OutputStream out = socket.getOutputStream();
@@ -77,8 +87,10 @@ public final class InProcessOrawire implements AutoCloseable {
             if (!auth.success()) {
                 return;
             }
-            new RequestLoop(reader, out, postgres, oracle, null, null, options, stages, registry, null, null,
-                    AccessContext.ANONYMOUS).run();
+            RequestLoop loop = new RequestLoop(reader, out, postgres, oracle, null, null, options, stages, registry,
+                    null, null, AccessContext.ANONYMOUS);
+            latestSession.set(loop);
+            loop.run();
         } catch (Exception e) {
             System.out.println("[in-process orawire] session ended: " + e);
         }
