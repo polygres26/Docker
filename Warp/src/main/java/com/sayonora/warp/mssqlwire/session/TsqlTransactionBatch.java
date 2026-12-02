@@ -72,6 +72,10 @@ record TsqlTransactionBatch(Kind kind, String name, boolean onlyInTransaction, L
 
     private static final Set<String> OPERATORS = Set.of("=", ">", "<", ">=", "<=", "<>", "!=");
 
+    /** Options under which SQL Server does not carry out the statements that follow: ignoring ON would run them. */
+    private static final Set<String> NOT_RUNNING_OPTIONS = Set.of("fmtonly", "noexec", "parseonly", "showplan_all",
+            "showplan_text", "showplan_xml");
+
     /** Words that start a statement, so they cannot be the name in {@code ROLLBACK TRAN <name>}. */
     private static final Set<String> STATEMENT_WORDS = Set.of("alter", "backup", "begin", "break", "bulk", "checkpoint",
             "close", "commit", "continue", "create", "dbcc", "deallocate", "declare", "delete", "deny", "disable", "drop",
@@ -261,12 +265,14 @@ record TsqlTransactionBatch(Kind kind, String name, boolean onlyInTransaction, L
             i++;
         }
         boolean implicit = false;
+        boolean notRunning = false;
         int names = 0;
         while (true) {
             if (i >= t.size() || t.get(i).type() != SqlTokens.Type.WORD || isVariable(t.get(i))) {
                 return -1;
             }
             implicit |= matches(t, i, "IMPLICIT_TRANSACTIONS");
+            notRunning |= NOT_RUNNING_OPTIONS.contains(t.get(i).value().toLowerCase(Locale.ROOT));
             names++;
             i++;
             if (!matches(t, i, ",")) {
@@ -276,6 +282,9 @@ record TsqlTransactionBatch(Kind kind, String name, boolean onlyInTransaction, L
         }
         Op op = Op.OPTION;
         if (matches(t, i, "ON") || matches(t, i, "OFF")) {
+            if (notRunning && matches(t, i, "ON")) {
+                return -1;
+            }
             if (implicit) {
                 op = matches(t, i, "ON") ? Op.IMPLICIT_ON : Op.IMPLICIT_OFF;
             }
