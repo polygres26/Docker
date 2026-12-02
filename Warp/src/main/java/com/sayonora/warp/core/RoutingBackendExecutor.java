@@ -40,6 +40,9 @@ public final class RoutingBackendExecutor implements BackendExecutor {
     // connection instead of opening a second, pooled one -- see withDefaultExecutorBackendName.
     private String defaultExecutorBackendName = BackendRegistry.DEFAULT_BACKEND_NAME;
 
+    // A backend the owning wire session keeps its own connection to (mywire / mssqlwire native mode), or null.
+    private NativeBackendSession sessionBackend;
+
     private Map<String, Connection> transactionConnections;
 
     private Map<String, String> cursorTargets;
@@ -144,8 +147,18 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         return this;
     }
 
+    /** Statements for {@code session}'s backend run on that session's own connection, which is where its transaction is. */
+    void attachSessionBackend(NativeBackendSession session) {
+        this.sessionBackend = session;
+    }
+
     public boolean inTransaction() {
         return transactionConnections != null;
+    }
+
+    /** True if the open transaction has work on a routed backend, which only {@link #endTransaction} commits. */
+    public boolean hasTransactionBranches() {
+        return transactionConnections != null && !transactionConnections.isEmpty();
     }
 
     public void markTransactionFailed() {
@@ -161,8 +174,15 @@ public final class RoutingBackendExecutor implements BackendExecutor {
 
     private volatile SessionCacheContext sessionCache;
 
+    /** Null until a {@link StatementPipeline} has wired one. */
+    SessionCacheContext sessionCache() {
+        return sessionCache;
+    }
+
     public void beginTransaction() {
-        if (sessionCache != null) {
+        // an Oracle front end's cache context holds writes back all the time already, and reads outside a transaction
+        // of the client's own are not "inside" one
+        if (sessionCache != null && !sessionCache.implicitTransactions()) {
             sessionCache.begin();
         }
         transactionConnections = new LinkedHashMap<>();
@@ -204,6 +224,9 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         if (writeTokens != null && actuallyCommit && firstFailure == null) {
             for (String name : transactionConnections.keySet()) {
                 recordWriteToken(name);
+            }
+            if (sessionBackend != null) {
+                recordWriteToken(sessionBackend.backendName());
             }
         }
         for (Connection connection : transactionConnections.values()) {
@@ -282,6 +305,24 @@ public final class RoutingBackendExecutor implements BackendExecutor {
             BackendScope.check(statement.backendScope(), targetName == null ? defaultExecutorBackendName : targetName);
         }
 
+        if (sessionBackend != null && sessionBackend.backendName().equals(targetName)
+                && (transactionConnections == null || sessionBackend.inTransaction())) {
+            if (transactionConnections == null && !sessionBackend.hasSessionState()) {
+                // a read nothing on the session's connection bears on may go where any other routed read goes
+                if (READ_ROUTING_ENABLED
+                        && SqlMetricsCollector.classify(statement.sqlText()) == SqlMetricsCollector.StatementKind.READ) {
+                    BackendTarget own = registry.resolveForRouting(targetName);
+                    if (own != null) {
+                        return executeOnFreshConnection(own, statement);
+                    }
+                }
+                ExecutionResult viaReplica = tryReplicaRead(targetName, statement, false);
+                if (viaReplica != null) {
+                    return viaReplica;
+                }
+            }
+            return sessionBackend.execute(statement);
+        }
         if (targetName == null || registry.isEmpty() || BackendRegistry.DEFAULT_BACKEND_NAME.equals(targetName)
                 || defaultExecutorBackendName.equals(targetName)) {
             // The common case -- no WARP_ROUTER_* rule matched -- normally always uses
@@ -482,8 +523,17 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         }
         long total = 0;
         if (transactionConnections != null) {
-            for (Map.Entry<BackendTarget, Statement> e : work.entrySet()) {
-                total += executeOnTransactionConnection(e.getKey(), e.getValue()).updateCount();
+            int written = 0;
+            try {
+                for (Map.Entry<BackendTarget, Statement> e : work.entrySet()) {
+                    total += executeOnTransactionConnection(e.getKey(), e.getValue()).updateCount();
+                    written++;
+                }
+            } catch (SQLException | RuntimeException failure) {
+                if (written > 0) {
+                    transactionFailed = true; // part of the statement is in the transaction, which so must not commit
+                }
+                throw failure;
             }
             return ExecutionResult.ofUpdate(total);
         }
@@ -832,12 +882,12 @@ public final class RoutingBackendExecutor implements BackendExecutor {
     }
 
     private ExecutionResult executeOnTransactionConnection(BackendTarget target, Statement statement) throws SQLException {
+        if (sessionBackend != null && sessionBackend.backendName().equals(target.name()) && sessionBackend.inTransaction()) {
+            return sessionBackend.execute(statement); // a shard that is the session's own backend
+        }
         Connection connection = transactionConnections.get(target.name());
         if (connection == null) {
-            
-            XaBackendFactory.XaBranch branch = XaBackendFactory.open(target);
-            xaTransaction.addBranch(target, branch.resource());
-            connection = branch.connection();
+            connection = xaTransaction.enlist(target);
             transactionConnections.put(target.name(), connection);
             branchDialects.put(target.name(), target.dialect());
             try {

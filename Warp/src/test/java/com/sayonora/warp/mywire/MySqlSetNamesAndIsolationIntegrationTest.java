@@ -17,9 +17,9 @@ import org.junit.jupiter.api.Test;
  * NAMES} is sent by essentially every real MySQL client at connection time -- this now correctly
  * ACKs it (client_encoding is already UTF8 on the real backend connection either way) instead of
  * the client having no idea whether its request was honored. A non-UTF8 charset is deliberately
- * left as a no-op (see MySqlWireSessionHandler#UTF8_FAMILY_CHARSETS's own javadoc: actually
- * issuing "SET client_encoding" to a non-UTF8 value against the shared backend connection breaks
- * pgjdbc itself, since that's the SAME connection Warp's own backend driver depends on).
+ * acknowledged and ignored too: actually issuing "SET client_encoding" to a non-UTF8 value against
+ * the shared backend connection breaks pgjdbc itself, since that's the SAME connection Warp's own
+ * backend driver depends on.
  */
 class MySqlSetNamesAndIsolationIntegrationTest {
 

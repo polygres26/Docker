@@ -6,11 +6,15 @@ import com.sayonora.warp.core.BackendTarget;
 import com.sayonora.warp.core.ErrorCatalog;
 import java.sql.Connection;
 import java.sql.SQLException;
+import javax.sql.ConnectionEvent;
+import javax.sql.ConnectionEventListener;
 import javax.sql.XAConnection;
 import javax.sql.XADataSource;
 import javax.transaction.xa.XAResource;
 import oracle.jdbc.xa.client.OracleXADataSource;
 import org.postgresql.xa.PGXADataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Real {@code XAResource}-based 2PC branch construction, using each engine's own vendor-provided
@@ -28,6 +32,8 @@ import org.postgresql.xa.PGXADataSource;
  * assumed from the mere existence of the vendor class.
  */
 public final class XaBackendFactory {
+
+    private static final Logger log = LoggerFactory.getLogger(XaBackendFactory.class);
 
     public record XaBranch(Connection connection, XAResource resource, XAConnection xaConnection) {
     }
@@ -88,10 +94,31 @@ public final class XaBackendFactory {
             setCredentials(dataSource, user, password);
         }
         XAConnection xaConnection = dataSource.getXAConnection();
+        closeWithItsHandle(xaConnection);
         Connection connection = xaConnection.getConnection();
 
         connection.setAutoCommit(false);
         return new XaBranch(connection, xaConnection.getXAResource(), xaConnection);
+    }
+
+    /** Closing the {@link Connection} of an {@code XAConnection} only closes that handle: the physical backend session
+     * stays open. Each branch has its own, never pooled, so it is closed along with its handle. */
+    private static void closeWithItsHandle(XAConnection xaConnection) {
+        xaConnection.addConnectionEventListener(new ConnectionEventListener() {
+            @Override
+            public void connectionClosed(ConnectionEvent event) {
+                try {
+                    xaConnection.close();
+                } catch (SQLException e) {
+                    log.warn("xa: failed to close a branch's backend connection: {}", e.getMessage());
+                }
+            }
+
+            @Override
+            public void connectionErrorOccurred(ConnectionEvent event) {
+                // the handle is still closed by whoever opened the branch, which ends up above
+            }
+        });
     }
 
     private static void setUrl(XADataSource dataSource, String url) {
