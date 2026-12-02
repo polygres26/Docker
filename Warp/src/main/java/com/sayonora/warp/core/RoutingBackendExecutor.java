@@ -1,5 +1,6 @@
 package com.sayonora.warp.core;
 
+import com.sayonora.warp.core.access.PhysicalSessionState;
 import com.sayonora.warp.xa.XaBackendFactory;
 import com.sayonora.warp.xa.XaRecoveryLog;
 import com.sayonora.warp.xa.XaTransaction;
@@ -46,6 +47,11 @@ public final class RoutingBackendExecutor implements BackendExecutor {
     private XaTransaction xaTransaction;
 
     private boolean transactionFailed;
+
+    // ---- savepoints of the open transaction (see the savepoint methods) -----------------------
+    private SavepointStack savepoints;
+    private Map<String, SourceDialect> branchDialects;
+    private boolean rollbackOnly;
 
     // ---- read-replica routing (see ReplicaRouter) ----------------------------------------
     // Wall-clock millis of this session's most recent statement that was not a plain replica-safe
@@ -153,6 +159,9 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         cursorTargets = new LinkedHashMap<>();
         xaTransaction = new XaTransaction(recoveryLog);
         transactionFailed = false;
+        savepoints = new SavepointStack();
+        branchDialects = new LinkedHashMap<>();
+        rollbackOnly = false;
     }
 
     public void endTransaction(boolean commit) throws SQLException {
@@ -188,6 +197,9 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         transactionConnections = null;
         cursorTargets = null;
         xaTransaction = null;
+        savepoints = null;
+        branchDialects = null;
+        rollbackOnly = false;
         if (firstFailure != null) {
             throw firstFailure;
         }
@@ -808,6 +820,16 @@ public final class RoutingBackendExecutor implements BackendExecutor {
             xaTransaction.addBranch(target, branch.resource());
             connection = branch.connection();
             transactionConnections.put(target.name(), connection);
+            branchDialects.put(target.name(), target.dialect());
+            try {
+                // a backend joining late gets the live savepoints, so that a rollback to one of them undoes its work too
+                for (SavepointStack.Savepoint savepoint : savepoints.live()) {
+                    SavepointStack.run(connection, SavepointStack.establishSql(target.dialect(), savepoint.backendName()));
+                }
+            } catch (SQLException e) {
+                transactionFailed = true;
+                throw e;
+            }
         }
         try {
             return new JdbcBackendExecutor(connection).execute(statement);
@@ -815,6 +837,120 @@ public final class RoutingBackendExecutor implements BackendExecutor {
 
             transactionFailed = true;
             throw e;
+        }
+    }
+
+    // ---- savepoints --------------------------------------------------------------------------
+    // Each one acts on the session's own connection ("own": null when this transaction holds none) and on every routed
+    // branch. "ownSql" is the statement to send to "own": the client's own text where the backend shares the client's
+    // naming rules, null to use Warp's backend-side name. None of these ends the transaction, so nothing that hangs off
+    // endTransaction may be triggered here.
+
+    /** True between {@link #beginTransaction} and {@link #endTransaction} if there is a savepoint to go back to. */
+    public boolean hasSavepoints() {
+        return savepoints != null && !savepoints.isEmpty();
+    }
+
+    /** SAVEPOINT. See {@link SavepointStack#add} for {@code replaceSameName}. */
+    public void savepoint(String key, boolean replaceSameName, Connection own, String ownSql) throws SQLException {
+        requireTransaction();
+        String name = savepoints.nextBackendName();
+        if (own != null) {
+            SavepointStack.run(own, ownSql != null ? ownSql : SavepointStack.establishSql(null, name));
+        }
+        for (Map.Entry<String, Connection> branch : transactionConnections.entrySet()) {
+            SavepointStack.run(branch.getValue(), SavepointStack.establishSql(branchDialects.get(branch.getKey()), name));
+        }
+        savepoints.add(new SavepointStack.Savepoint(key, name, transactionFailed), replaceSameName);
+    }
+
+    /** ROLLBACK TO SAVEPOINT. @return false, having changed nothing, if there is no savepoint called {@code key} */
+    public boolean rollbackToSavepoint(String key, Connection own, String ownSql) throws SQLException {
+        requireTransaction();
+        SavepointStack.Savepoint savepoint = savepoints.find(key);
+        if (savepoint == null && (own == null || ownSql == null)) {
+            return false;
+        }
+        if (own != null) {
+            // With the client's own text the backend decides: it may know a savepoint Warp does not (one made inside a
+            // multi-statement string)
+            SavepointStack.run(own, ownSql != null ? ownSql : SavepointStack.rollbackSql(null, savepoint.backendName()));
+            PhysicalSessionState.invalidate(own); // settings applied after the savepoint are rolled back with it
+        }
+        if (savepoint == null) {
+            if (!transactionConnections.isEmpty()) {
+                rollbackOnly = true;
+                transactionFailed = true;
+                throw new SQLException("savepoint \"" + key + "\" is unknown on the other backends of this transaction; "
+                        + "it can only be rolled back as a whole", "3B001");
+            }
+            transactionFailed = false;
+            return true;
+        }
+        try {
+            for (Map.Entry<String, Connection> branch : transactionConnections.entrySet()) {
+                SavepointStack.run(branch.getValue(),
+                        SavepointStack.rollbackSql(branchDialects.get(branch.getKey()), savepoint.backendName()));
+            }
+        } catch (SQLException e) {
+            // some backends are back at the savepoint and some are not: committing would keep half of the undone work
+            rollbackOnly = true;
+            transactionFailed = true;
+            throw e;
+        }
+        savepoints.rolledBackTo(savepoint);
+        transactionFailed = rollbackOnly || savepoint.transactionFailed();
+        return true;
+    }
+
+    /** RELEASE SAVEPOINT. @return false, having changed nothing, if there is no savepoint called {@code key} */
+    public boolean releaseSavepoint(String key, Connection own, String ownSql) throws SQLException {
+        requireTransaction();
+        SavepointStack.Savepoint savepoint = savepoints.find(key);
+        if (savepoint == null && (own == null || ownSql == null)) {
+            return false;
+        }
+        if (own != null) {
+            SavepointStack.run(own, ownSql != null ? ownSql : SavepointStack.releaseSql(null, savepoint.backendName()));
+        }
+        if (savepoint == null) {
+            return true;
+        }
+        for (Map.Entry<String, Connection> branch : transactionConnections.entrySet()) {
+            String sql = SavepointStack.releaseSql(branchDialects.get(branch.getKey()), savepoint.backendName());
+            if (sql != null) {
+                SavepointStack.run(branch.getValue(), sql);
+            }
+        }
+        savepoints.released(savepoint);
+        return true;
+    }
+
+    /** True if routed backends (anything but the session's own connection) take part in the open transaction. */
+    public boolean hasRoutedBranches() {
+        return transactionConnections != null && !transactionConnections.isEmpty();
+    }
+
+    /** True if a statement failed in the open transaction. */
+    public boolean transactionFailed() {
+        return transactionConnections != null && transactionFailed;
+    }
+
+    /** True once a rollback to a savepoint reached some backends and not others: the session must not commit anything,
+     * its own connection included. */
+    public boolean mustRollBack() {
+        return rollbackOnly;
+    }
+
+    /** What a front end reports for a COMMIT that {@link #mustRollBack} turned into a rollback. */
+    public static SQLException rolledBackInsteadOfCommitted() {
+        return new SQLException("the transaction was rolled back instead of committed: an earlier rollback to a savepoint "
+                + "did not reach every backend", "40000");
+    }
+
+    private void requireTransaction() throws SQLException {
+        if (transactionConnections == null) {
+            throw new SQLException("there is no transaction in progress", "25P01");
         }
     }
 }

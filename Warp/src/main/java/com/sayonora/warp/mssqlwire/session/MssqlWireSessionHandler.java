@@ -73,6 +73,8 @@ public final class MssqlWireSessionHandler implements Runnable {
     // begins a transaction right after connecting, and that must not pin a connection while the client is idle.
     // Reads before the first write run in autocommit mode, which is indistinguishable at READ COMMITTED.
     private boolean pendingBegin;
+    // The name BEGIN TRAN gave the open transaction, if any: ROLLBACK TRAN <that name> rolls all of it back.
+    private String transactionName;
     // SCOPE_IDENTITY() / @@IDENTITY are per-session: with the connection released after every statement they are
     // answered from the generated key of this session's last INSERT instead of from the backend.
     private long lastIdentity;
@@ -403,8 +405,12 @@ public final class MssqlWireSessionHandler implements Runnable {
     // "next statement implicitly opens a transaction" mode, not a TDS-level flag -- confirmed the
     // same way mywire's own SET autocommit=0/1 finding was.
     private static final Pattern TRANSACTION_CONTROL_STATEMENT = Pattern.compile(
-            "IF\\s+@@TRANCOUNT|BEGIN\\s+TRAN|COMMIT\\s+TRAN|ROLLBACK\\s+TRAN|SAVE\\s+TRAN|IMPLICIT_TRANSACTIONS",
+            "IF\\s+@@TRANCOUNT|BEGIN\\s+TRAN|COMMIT\\s+TRAN|ROLLBACK\\s+TRAN|IMPLICIT_TRANSACTIONS",
             Pattern.CASE_INSENSITIVE);
+
+    // Cheap first look: only a batch containing one of these can be transaction control, and only it is taken apart.
+    private static final Pattern TRANSACTION_CONTROL_HINT = Pattern.compile(
+            "\\b(?:BEGIN|COMMIT|ROLLBACK|SAVE|IMPLICIT_TRANSACTIONS)\\b|@@TRANCOUNT", Pattern.CASE_INSENSITIVE);
 
     /** Real gap found live (same audit that found mywire's identical one): the comment this
      * pattern used to justify no-op'ing every match is now out of date -- mssql-jdbc's
@@ -413,17 +419,11 @@ public final class MssqlWireSessionHandler implements Runnable {
      * Connection#setAutoCommit(false/true)}, need a REAL backend connection in manual-commit mode
      * to mean anything; with the old per-statement-fresh-connection design there wasn't one, so
      * no-op was the only safe choice. Now that the session's backend connection lease is in place,
-     * these can (and must) actually run. Checked in this exact order -- ROLLBACK/COMMIT before
-     * IMPLICIT_TRANSACTIONS ON -- because a real {@code setAutoCommit(true)} batch contains BOTH
-     * "IMPLICIT_TRANSACTIONS OFF" and a trailing "COMMIT TRAN": the COMMIT is the real action,
-     * the IMPLICIT_TRANSACTIONS OFF alone doesn't end anything by itself. {@code SAVE TRAN} (named
-     * savepoints) still falls through to a no-op below (matched by {@link
-     * #TRANSACTION_CONTROL_STATEMENT} but none of the checked verbs) -- not yet implemented, same
-     * as before this fix; still correctly swallowed rather than reaching the (Postgres-translated)
-     * backend as invalid T-SQL syntax. */
+     * these can (and must) actually run. */
     private void endTransaction(boolean commit) throws SQLException {
+        boolean doCommit = commit && !routingExecutor.mustRollBack();
         try {
-            if (commit) {
+            if (doCommit) {
                 lease.commit();
             } else {
                 lease.rollback();
@@ -433,12 +433,19 @@ public final class MssqlWireSessionHandler implements Runnable {
             pendingBegin = false;
             lease.releaseIfIdle();
         }
-        routingExecutor.endTransaction(commit);
+        routingExecutor.endTransaction(doCommit);
+        if (doCommit != commit) {
+            throw com.sayonora.warp.core.RoutingBackendExecutor.rolledBackInsteadOfCommitted();
+        }
     }
 
-    private void beginTransaction() {
+    private void beginTransaction(String name) {
+        if (inTransaction) {
+            return; // a nested BEGIN TRAN: starting over would forget the open transaction's savepoints
+        }
         inTransaction = true;
         pendingBegin = true;
+        transactionName = name;
         routingExecutor.beginTransaction();
     }
 
@@ -452,21 +459,57 @@ public final class MssqlWireSessionHandler implements Runnable {
                 && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.SQL_SERVER, sql)) {
             return; // nothing to keep on the connection yet
         }
-        if (route.permitsDefault()) {
+        beginPhysicalTransaction();
+    }
+
+    private void beginPhysicalTransaction() throws SQLException {
+        if (route.permitsDefault() && !lease.inTransaction()) {
             lease.begin(); // a session routed to another backend never borrows the default backend's connection
         }
         if (!inTransaction) {
             inTransaction = true;
+            transactionName = null;
             routingExecutor.beginTransaction();
         }
         pendingBegin = false;
     }
 
+    /** @return true if the batch was transaction control and has been carried out here */
     private boolean handleTransactionControl(String sql) throws SQLException {
-        if (!TRANSACTION_CONTROL_STATEMENT.matcher(sql).find()) {
+        if (!TRANSACTION_CONTROL_HINT.matcher(sql).find()) {
             return false;
         }
-        String upper = sql.toUpperCase(java.util.Locale.ROOT);
+        TsqlTransactionBatch batch = TsqlTransactionBatch.analyze(sql);
+        switch (batch.kind()) {
+            case SAVE -> saveTransaction(batch.name(), batch.onlyInTransaction());
+            case BEGIN_AND_SAVE -> {
+                beginTransaction(null);
+                saveTransaction(batch.name(), false);
+            }
+            case ROLLBACK_NAMED, ROLLBACK_VARIABLE -> rollbackTransaction(batch);
+            case ROLLBACK, COMMIT -> {
+                if (inTransaction) {
+                    endTransaction(batch.kind() == TsqlTransactionBatch.Kind.COMMIT);
+                }
+            }
+            case UNSUPPORTED -> throw unsupportedSavepointBatch();
+            default -> {
+                return handleOtherTransactionBatch(batch);
+            }
+        }
+        return true;
+    }
+
+    /** Batches that mention transaction control among other things: the batch as a whole stands for its transaction
+     * effect and is not sent to the backend. Checked in this exact order -- ROLLBACK/COMMIT before
+     * IMPLICIT_TRANSACTIONS ON -- because a real {@code setAutoCommit(true)} batch contains BOTH "IMPLICIT_TRANSACTIONS
+     * OFF" and a trailing "COMMIT TRAN": the COMMIT is the real action, the IMPLICIT_TRANSACTIONS OFF alone doesn't end
+     * anything by itself. */
+    private boolean handleOtherTransactionBatch(TsqlTransactionBatch batch) throws SQLException {
+        if (!TRANSACTION_CONTROL_STATEMENT.matcher(batch.code()).find()) {
+            return false;
+        }
+        String upper = batch.code().toUpperCase(java.util.Locale.ROOT);
         // The mode switch is independent of what else the batch says: mssql-jdbc's setAutoCommit(true) is ONE batch
         // "SET IMPLICIT_TRANSACTIONS OFF IF @@TRANCOUNT > 0 COMMIT TRAN" (mode off AND commit).
         java.util.regex.Matcher implicit = IMPLICIT_TRANSACTIONS_SWITCH.matcher(upper);
@@ -487,9 +530,59 @@ public final class MssqlWireSessionHandler implements Runnable {
             // any currently-open transaction exactly as it is matches real SQL Server, where
             // turning implicit_transactions off doesn't itself end an already-open transaction.
         } else if (upper.contains("BEGIN")) {
-            beginTransaction();
+            beginTransaction(batch.beginName());
         }
         return true;
+    }
+
+    private void saveTransaction(String name, boolean onlyInTransaction) throws SQLException {
+        if (!inTransaction) {
+            if (onlyInTransaction) {
+                return;
+            }
+            if (!implicitTransactions) {
+                throw sqlServerError(628, "Cannot issue SAVE TRANSACTION when there is no active transaction.");
+            }
+        }
+        beginPhysicalTransaction(); // the savepoint needs a transaction that really exists
+        routingExecutor.savepoint(name, false, transactionConnection(), null);
+    }
+
+    /** {@code ROLLBACK TRAN name}: back to the latest savepoint of that name, or the whole transaction if it is the
+     * transaction's own name; any other name is an error that changes nothing. */
+    private void rollbackTransaction(TsqlTransactionBatch batch) throws SQLException {
+        if (!inTransaction) {
+            if (batch.onlyInTransaction()) {
+                return;
+            }
+            throw sqlServerError(3903, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.");
+        }
+        if (batch.kind() == TsqlTransactionBatch.Kind.ROLLBACK_VARIABLE) {
+            if (routingExecutor.hasSavepoints()) {
+                throw unsupportedSavepointBatch(); // the variable may name a savepoint or the transaction: no guessing
+            }
+            endTransaction(false);
+        } else if (!routingExecutor.rollbackToSavepoint(batch.name(), transactionConnection(), null)) {
+            if (!batch.name().equals(transactionName)) {
+                throw sqlServerError(6401, "Cannot roll back " + batch.name()
+                        + ". No transaction or savepoint of that name was found.");
+            }
+            endTransaction(false);
+        }
+    }
+
+    private static SQLException unsupportedSavepointBatch() {
+        return sqlServerError(50000, "Warp runs SAVE TRANSACTION and ROLLBACK TRANSACTION <name> only as a batch of "
+                + "their own with a literal name. Nothing in this batch was run.");
+    }
+
+    private static SQLException sqlServerError(int number, String message) {
+        return new SQLException(message, "HY000", number);
+    }
+
+    /** The session's own backend connection if the open transaction holds one, else null. */
+    private java.sql.Connection transactionConnection() throws SQLException {
+        return lease.inTransaction() ? lease.acquire() : null;
     }
 
     private void queryLoop(DataInputStream in, OutputStream out, TdsPacket packets) throws IOException {
@@ -743,9 +836,10 @@ public final class MssqlWireSessionHandler implements Runnable {
                     return;
                 }
             } catch (SQLException e) {
+                // a vendor code is already SQL Server's own (Warp raised it); the Postgres driver never sets one
+                int number = e.getErrorCode() > 0 ? e.getErrorCode() : SqlStateErrorMapper.SQL_SERVER_DEFAULT;
                 packets.writeMessage(out, TdsPacketType.TABULAR_RESULT,
-                        TdsTokens.errorMessage(SqlStateErrorMapper.SQL_SERVER_DEFAULT,
-                                e.getMessage() == null ? "backend error" : e.getMessage()));
+                        TdsTokens.errorMessage(number, e.getMessage() == null ? "backend error" : e.getMessage()));
                 return;
             }
         }
