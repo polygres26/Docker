@@ -429,10 +429,25 @@ with two real, separate JVM processes joining one real Ignite cluster: a plan/st
 process was immediately visible to the other.
 
 **Deliberately narrow scope, still**: a fresh Calcite connection per statement (no connection
-cache), no native RLS/VPD session pass-through for the federated connection (`AccessControlStage`'s
-own row-filter/column-mask SQL rewriting, run earlier in the pipeline, is the only enforcement),
-and a statement referencing more than 2 federated backends in one query falls straight through to
+cache), and a statement referencing more than 2 federated backends in one query falls straight through to
 scatter-gather's own broadcast-and-merge behavior, unfiltered.
+
+#### 4.3.1 Firewall and access control on federated queries
+
+A query federated across backends (`SchemaFederationStage` for schema rules, or schema auto-discovery for
+plain table names) is held to the same rules as any other statement, whether it comes from a wire client,
+`execute_sql` or `query_federated`:
+
+| Control | On a federated query |
+|---|---|
+| SQL firewall (§3.3) | Judges the statement as the client wrote it. A refused statement opens no federated connection |
+| Row filters and column masks | Rewrite the statement before it is federated. Where Calcite cannot run the result (a filter column present in more than one of the joined tables is ambiguous, say) the query fails with that error; it never runs without the rule |
+| Native row-level security (`WARP_ACCESS_NATIVE_RLS_DIALECTS`, Postgres and Oracle) | Each mounted backend of a named dialect gets the caller's session context. Such a query always takes the sequential path, not the parallel join engine, whose own connections carry no session context |
+| Workload capture | Records the statement |
+| QoS admission control, result cache, rollups, statement statistics, query repair | **Not applied**: these run after federation in the pipeline |
+
+A statement with bind parameters, whether the client's own or the one a row filter adds, is prepared by
+Calcite from its text, so the values stay parameters all the way to the backends.
 
 **Real, declarative per-table sharding (`WARP_TABLE_SHARDS`).** Everything above (`ShardRule`)
 needs a client to type a schema-qualifier prefix like `public.` in every query just to opt a
@@ -3263,7 +3278,18 @@ learns which evidence to seek from, not something to embed into the model's own 
 | `sample_rows` | A representative sample of rows | Same row-cap syntax split as `compare_groups` |
 | `find_outliers` | Rows more than *threshold* standard deviations from the column's own mean (z-score), most extreme first | Same stddev-function and row-cap differences as `column_stats`/`compare_groups` |
 | `find_join_path` | Real breadth-first search over the schema's own foreign keys — the shortest JOIN chain between two tables, as a hop list plus ready-to-use JOIN SQL | Postgres/MySQL/SQL Server share one ANSI query (`information_schema.referential_constraints` joined to `key_column_usage` twice); Oracle uses `user_constraints`/`user_cons_columns` (no `information_schema` at all) |
-| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool |
+| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool. Firewall and access control apply in every mode (below) |
+
+**Firewall and access control.** `query_federated` and `explain_sql` obey the rules `execute_sql` does, for the
+calling user:
+
+- `query_federated` runs through the same pipeline as `execute_sql`, federated or not: rows are filtered, columns
+  masked, or the query is refused with the rule's own error. What applies to a federated query is listed in §4.3.1.
+- `explain_sql` first shows the firewall the statement **without** the `EXPLAIN` in front, so a rule on a statement
+  type (`SELECT`, `DELETE`) still matches. On Postgres and MySQL, row filters and column masks then rewrite the
+  statement being explained. On **Oracle and SQL Server** the statement is explained exactly as sent, so where a row
+  filter or a column mask would have to change it, it is refused (SQLSTATE `42501`), as is whatever access control
+  rejects outright. A refused statement is not sent to the backend.
 
 Table/column/group-by identifiers arrive as free-form tool arguments and get interpolated
 directly into SQL text (bind parameters can't stand in for identifiers) — every tool validates

@@ -556,6 +556,7 @@ public final class Main {
                 }
             }
         }
+        routerStage.setNativeRlsInitializers(nativeRlsInitializers);
         if (!nativeRlsInitializers.isEmpty()) {
             log.info("native RLS/VPD: enabled for federated mounts on dialect(s) {} -- a mounted "
                     + "backend's real CREATE POLICY/DBMS_RLS now sees the calling AccessContext's own "
