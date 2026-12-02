@@ -5,8 +5,10 @@ import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.DialectErrorMessages;
 import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
+import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
+import com.sayonora.warp.core.SqlTokens;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -200,15 +202,16 @@ public final class MySqlWireSessionHandler implements Runnable {
     // real MySQL itself expects. Both need to actually toggle this session's real backend
     // connection, not be swallowed as a no-op the way SET_STATEMENT already does for every other
     // SET.
-    private static final java.util.regex.Pattern TXN_CONTROL_PREFIX = java.util.regex.Pattern.compile(
-            "^\\s*(start\\s+transaction|begin|commit|rollback)\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.Set<String> TXN_CONTROL_WORDS =
+            java.util.Set.of("start", "begin", "commit", "rollback", "savepoint", "release");
     private static final java.util.regex.Pattern SET_AUTOCOMMIT = java.util.regex.Pattern.compile(
             "^\\s*set\\s+(?:session\\s+|@@(?:session\\.)?)?autocommit\\s*=\\s*'?(0|1|off|on|false|true)'?\\s*$",
             java.util.regex.Pattern.CASE_INSENSITIVE);
 
     private void endTransaction(boolean commit) throws SQLException {
+        boolean doCommit = commit && !routingExecutor.mustRollBack();
         try {
-            if (commit) {
+            if (doCommit) {
                 lease.commit();
             } else {
                 lease.rollback();
@@ -218,7 +221,10 @@ public final class MySqlWireSessionHandler implements Runnable {
             pendingBegin = false;
             lease.releaseIfIdle();
         }
-        routingExecutor.endTransaction(commit);
+        routingExecutor.endTransaction(doCommit);
+        if (doCommit != commit) {
+            throw com.sayonora.warp.core.RoutingBackendExecutor.rolledBackInsteadOfCommitted();
+        }
     }
 
     private void beginTransaction() {
@@ -236,7 +242,11 @@ public final class MySqlWireSessionHandler implements Runnable {
         if (lease.pinReason() == null && !lease.hasSettings() && com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.MYSQL, sql)) {
             return; // nothing to keep on the connection yet
         }
-        if (route.permitsDefault()) {
+        beginPhysicalTransaction();
+    }
+
+    private void beginPhysicalTransaction() throws SQLException {
+        if (route.permitsDefault() && !lease.inTransaction()) {
             lease.begin(); // a session routed to another backend never borrows the default backend's connection
         }
         if (!inTransaction) {
@@ -265,13 +275,29 @@ public final class MySqlWireSessionHandler implements Runnable {
             }
             return true;
         }
-        java.util.regex.Matcher prefix = TXN_CONTROL_PREFIX.matcher(sql);
-        if (!prefix.find()) {
+        String verb = SqlTokens.firstWord(SourceDialect.MYSQL, sql);
+        if (!TXN_CONTROL_WORDS.contains(verb)) {
             return false;
         }
-        String verb = prefix.group(1).replaceAll("\\s+", " ").toUpperCase(java.util.Locale.ROOT);
+        SavepointCommand savepoint = SavepointCommand.parse(SourceDialect.MYSQL, sql);
+        if (savepoint != null) {
+            handleSavepoint(savepoint);
+            return true;
+        }
+        java.util.List<SqlTokens.Token> words = SqlTokens.tokenize(SourceDialect.MYSQL, sql);
+        if (words == null) {
+            return false;
+        }
+        int clause = isWord(words, 1, "work") ? 2 : 1; // where COMMIT/ROLLBACK's own clauses start
+        boolean chain = isWord(words, clause, "and") && isWord(words, clause + 1, "chain");
         switch (verb) {
-            case "START TRANSACTION", "BEGIN" -> beginTransaction();
+            case "begin" -> beginTransaction();
+            case "start" -> {
+                if (!isWord(words, 1, "transaction")) {
+                    return false;
+                }
+                beginTransaction();
+            }
             // Real gap found live: a real mysql-connector-j client sends a bare "COMMIT"/
             // "ROLLBACK" even when it never explicitly started a transaction via SQL text (no
             // preceding START TRANSACTION/BEGIN and, confirmed live, no SET autocommit=0 either --
@@ -282,14 +308,16 @@ public final class MySqlWireSessionHandler implements Runnable {
             // genuinely in autocommit mode, since nothing here ever told it otherwise) -- a hard
             // failure for what real MySQL treats as a harmless no-op (COMMIT/ROLLBACK outside an
             // active transaction commits/rolls back nothing, it's not an error).
-            case "COMMIT" -> {
-                if (inTransaction) {
-                    endTransaction(true);
+            case "commit", "rollback" -> {
+                // "ROLLBACK ... TO" that is not a single savepoint statement is never a full rollback
+                if (verb.equals("rollback") && isWord(words, clause, "to")) {
+                    return false;
                 }
-            }
-            case "ROLLBACK" -> {
                 if (inTransaction) {
-                    endTransaction(false);
+                    endTransaction(verb.equals("commit"));
+                }
+                if (chain) {
+                    beginTransaction();
                 }
             }
             default -> {
@@ -297,6 +325,39 @@ public final class MySqlWireSessionHandler implements Runnable {
             }
         }
         return true;
+    }
+
+    private static boolean isWord(java.util.List<SqlTokens.Token> tokens, int index, String word) {
+        return index < tokens.size() && tokens.get(index).is(word);
+    }
+
+    /**
+     * SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT with MySQL's rules, on a Postgres backend whose own differ:
+     * names ignore case, re-using a name moves the savepoint, SAVEPOINT outside a transaction is accepted and holds
+     * nothing, and a missing savepoint is error 1305 that leaves the transaction untouched -- which is why the backend
+     * only ever sees Warp's own savepoint names, and never one that is not there.
+     */
+    private void handleSavepoint(SavepointCommand command) throws SQLException {
+        if (command.kind() == SavepointCommand.Kind.SAVEPOINT) {
+            if (inTransaction || implicitTransactions) {
+                beginPhysicalTransaction(); // the savepoint needs a transaction that really exists
+                routingExecutor.savepoint(command.key(), true, transactionConnection(), null);
+            }
+            return;
+        }
+        boolean found = inTransaction && (command.kind() == SavepointCommand.Kind.ROLLBACK_TO
+                ? routingExecutor.rollbackToSavepoint(command.key(), transactionConnection(), null)
+                : routingExecutor.releaseSavepoint(command.key(), transactionConnection(), null));
+        if (!found) {
+            throw new SQLException("SAVEPOINT " + command.name() + " does not exist", "42000", ER_SP_DOES_NOT_EXIST);
+        }
+    }
+
+    private static final int ER_SP_DOES_NOT_EXIST = 1305;
+
+    /** The session's own backend connection if the open transaction holds one, else null. */
+    private java.sql.Connection transactionConnection() throws SQLException {
+        return lease.inTransaction() ? lease.acquire() : null;
     }
 
     private record HandshakeStreams(DataInputStream in, OutputStream out) {
@@ -739,8 +800,11 @@ public final class MySqlWireSessionHandler implements Runnable {
                 }
             } catch (SQLException e) {
                 String state = sqlState(e);
-                packets.writePayload(out, MySqlMessages.errPacket(SqlStateErrorMapper.toMySqlError(state, e.getMessage()),
-                        state, e.getMessage() == null ? "backend error" : e.getMessage()));
+                // a vendor code is already MySQL's own (Warp raised it); the Postgres driver never sets one
+                int number = e.getErrorCode() > 0 ? e.getErrorCode()
+                        : SqlStateErrorMapper.toMySqlError(state, e.getMessage());
+                packets.writePayload(out, MySqlMessages.errPacket(number, state,
+                        e.getMessage() == null ? "backend error" : e.getMessage()));
                 return;
             }
         }
