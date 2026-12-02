@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.postgresql.PGConnection;
 import org.postgresql.PGNotification;
@@ -50,6 +51,16 @@ class CacheTriggerInstallerTest {
     static void stopPostgres() {
         if (postgres != null) {
             postgres.close();
+        }
+    }
+
+    /** Every test starts on a backend Warp has never touched: functions another test left behind would be
+     * owned by the admin, and a different role would then fail on them instead of on what it is testing. */
+    @BeforeEach
+    void removeWarpTriggersAndFunctions() throws SQLException {
+        try (Connection c = admin(); Statement st = c.createStatement()) {
+            st.execute("DROP FUNCTION IF EXISTS " + CacheTriggerInstaller.STMT_FUNCTION + "() CASCADE");
+            st.execute("DROP FUNCTION IF EXISTS " + CacheTriggerInstaller.ROWS_FUNCTION + "() CASCADE");
         }
     }
 
@@ -166,8 +177,9 @@ class CacheTriggerInstallerTest {
         CacheTriggerInstaller installer = new CacheTriggerInstaller(List.of("dynamo_item_orders"), List.of("dynamo_item_orders"));
         installer.install(target());
         try (Connection writer = admin(); Connection listener = admin(); Statement st = writer.createStatement()) {
-            listener.createStatement().execute("LISTEN " + CacheTriggerInstaller.CHANNEL);
+            // Emptied before LISTEN: TRUNCATE notifies too, and would be counted with the INSERT's.
             st.execute("TRUNCATE dynamo_item_orders");
+            listener.createStatement().execute("LISTEN " + CacheTriggerInstaller.CHANNEL);
             // The batch INSERT itself also fires a (degraded) notify; drain it before the UPDATE.
             st.execute("INSERT INTO dynamo_item_orders (pk_value, sk_value, item) SELECT 'k' || g, 's', '{}'::jsonb FROM generate_series(1, 10000) g");
             PGNotification[] insertNotes = listener.unwrap(PGConnection.class).getNotifications(5000);

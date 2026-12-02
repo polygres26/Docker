@@ -23,6 +23,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
@@ -95,6 +96,8 @@ class RowCacheSharingIntegrationTest {
                         .attributeDefinitions(AttributeDefinition.builder()
                                 .attributeName("id").attributeType(ScalarAttributeType.S).build())
                         .keySchema(KeySchemaElement.builder().attributeName("id").keyType(KeyType.HASH).build())
+                        // CreateTable needs a billing mode (or provisioned throughput), as on real DynamoDB.
+                        .billingMode(BillingMode.PAY_PER_REQUEST)
                         .build());
                 dynamo.putItem(PutItemRequest.builder().tableName("orders")
                         .item(Map.of(
@@ -156,6 +159,8 @@ class RowCacheSharingIntegrationTest {
                         .attributeDefinitions(AttributeDefinition.builder()
                                 .attributeName("id").attributeType(ScalarAttributeType.S).build())
                         .keySchema(KeySchemaElement.builder().attributeName("id").keyType(KeyType.HASH).build())
+                        // CreateTable needs a billing mode (or provisioned throughput), as on real DynamoDB.
+                        .billingMode(BillingMode.PAY_PER_REQUEST)
                         .build());
                 dynamo.putItem(PutItemRequest.builder().tableName("orders")
                         .item(Map.of("id", AttributeValue.builder().s("item-77").build(),

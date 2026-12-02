@@ -34,6 +34,12 @@ public final class CacheStats {
      * single largest, previously-invisible gap in cache transparency. */
     public static final String BYPASS_NOT_CONFIGURED = "not_configured";
     public static final String BYPASS_TABLE_NOT_CACHED = "table_not_cached";
+    /** A locking read, SELECT INTO, a volatile function (nextval, random, ...), or several statements. */
+    public static final String BYPASS_NOT_CACHEABLE = "not_cacheable";
+    /** The read ran inside an open transaction, which can see data nobody else may be handed. */
+    public static final String BYPASS_IN_TRANSACTION = "in_transaction";
+    /** The session has an uncommitted write to a table the read touches: it must see its own change. */
+    public static final String BYPASS_PENDING_WRITE = "pending_write";
 
     public record TableStat(String table, long hits, long misses) {
     }
