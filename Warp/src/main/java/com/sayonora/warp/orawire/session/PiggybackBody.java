@@ -2,6 +2,7 @@ package com.sayonora.warp.orawire.session;
 
 import com.sayonora.warp.orawire.ttc.TtcConstants;
 import com.sayonora.warp.orawire.ttc.TtcReader;
+import java.util.Arrays;
 
 /**
  * Where a piggyback's body ends, found by reading it. A body that is searched for the next message instead can be taken
@@ -10,6 +11,7 @@ import com.sayonora.warp.orawire.ttc.TtcReader;
 final class PiggybackBody {
 
     private static final int ATTRIBUTES = 9;
+    private static final int NO_VALUE = -1;
     /** The fifth attribute is the ECID's sequence number: its integer is that number, and no value follows for it. */
     private static final int SEQUENCE_NUMBER = 4;
 
@@ -41,6 +43,7 @@ final class PiggybackBody {
             }
             t.readUb4(); // which attributes changed
             int[] lengths = new int[ATTRIBUTES];
+            Arrays.fill(lengths, NO_VALUE);
             for (int i = 0; i < ATTRIBUTES; i++) {
                 int pointer = t.readUint8();
                 long n = t.readUb4();
@@ -48,10 +51,13 @@ final class PiggybackBody {
                     return -1;
                 }
                 if (i != SEQUENCE_NUMBER) {
-                    if (n < 0 || n > (pointer == 0 ? 0 : rest.length)) {
+                    // From 254 on a length byte means something else, and no attribute is anywhere near it.
+                    if (n < 0 || n > (pointer == 0 ? 0 : TtcConstants.TNS_LONG_LENGTH_INDICATOR - 1)) {
                         return -1;
                     }
-                    lengths[i] = (int) n;
+                    if (pointer == 1) {
+                        lengths[i] = (int) n;
+                    }
                 }
             }
             // With length bytes first: read as bare values, such a body would end inside its last value.
@@ -65,7 +71,14 @@ final class PiggybackBody {
     /** @return where the next message starts if the values are laid out this way, else -1 */
     private static int afterValues(byte[] rest, int at, int[] lengths, boolean lengthBytes) {
         for (int length : lengths) {
+            if (length == NO_VALUE) {
+                continue;
+            }
             if (length == 0) {
+                // An empty value may come with its length byte or without; no message starts with a zero.
+                if (lengthBytes && at < rest.length && rest[at] == 0) {
+                    at++;
+                }
                 continue;
             }
             if (lengthBytes) {
