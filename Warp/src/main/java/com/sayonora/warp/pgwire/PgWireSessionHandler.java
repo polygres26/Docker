@@ -108,8 +108,6 @@ public final class PgWireSessionHandler implements Runnable {
     private static final Set<String> TXN_CONTROL_WORDS = Set.of(
             "begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "prepare");
 
-    private static final Pattern FINISH_PREPARED = Pattern.compile("\\s*\\w+\\s+prepared\\b", Pattern.CASE_INSENSITIVE);
-
     /** @param resultFormatCodes the client's own requested result format per column, from its
      *      Bind message -- empty means "text for every column" (the common case), one entry
      *      means "this format for every column," N entries means one per column, all per the
@@ -911,13 +909,20 @@ public final class PgWireSessionHandler implements Runnable {
         return state == null || state.isBlank() ? "58000" : state;
     }
 
-    private static String commandTag(String sql, int updateCount) {
-        String verb = sql.strip().split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT);
+    /** Whether {@code sql}, a {@code COMMIT} or {@code ROLLBACK}, is the one that finishes a prepared transaction. */
+    private static boolean finishesPrepared(String sql) {
+        List<SqlTokens.Token> words = SqlTokens.tokenize(SourceDialect.POSTGRES, sql);
+        return words != null && isWord(words, 1, "prepared");
+    }
+
+    static String commandTag(String sql, int updateCount) {
+        String verb = com.sayonora.warp.core.SqlKeywords.verb(sql, SourceDialect.POSTGRES);
         return switch (verb) {
             case "INSERT" -> "INSERT 0 " + updateCount;
             case "UPDATE" -> "UPDATE " + updateCount;
             case "DELETE" -> "DELETE " + updateCount;
-            case "COMMIT", "ROLLBACK" -> FINISH_PREPARED.matcher(sql).lookingAt() ? verb + " PREPARED" : verb;
+            case "MERGE" -> "MERGE " + updateCount;
+            case "COMMIT", "ROLLBACK" -> finishesPrepared(sql) ? verb + " PREPARED" : verb;
             default -> verb;
         };
     }
