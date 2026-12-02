@@ -819,6 +819,28 @@ is operator-supplied rather than auto-detected from cloud instance-metadata, and
 behavior under a network partition is unaddressed (backup placement guarantees each AZ *would*
 hold a full copy if reachable, not that reads stay consistent during a partition).
 
+#### Cache network ports (firewall them)
+
+The embedded cache node opens these TCP listeners. Each takes the first free port of its range, so a
+second instance on the same host gets the next one.
+
+| Instance | Listener | TCP ports | Reachable on |
+|---|---|---|---|
+| Unclustered (the default), with a cache on | Ignite communication | 47100–47199 | loopback only |
+| `WARP_CLUSTER_ENABLED=true` | Ignite discovery | 47500–47599 | every interface |
+| `WARP_CLUSTER_ENABLED=true` | Ignite communication | 47100–47199 | every interface |
+
+**A clustered deployment must firewall both ranges** so that only the other Warp nodes can reach them.
+The nodes need both ranges open to each other, in both directions; clients and other hosts need
+neither. Without `WARP_TLS_KEYSTORE` neither port authenticates anyone: whoever can reach them can join
+the cluster, read and change cached query results, and is sent the other nodes' environment variables,
+database passwords included. With `WARP_TLS_KEYSTORE` both require TLS with a client certificate that
+the keystore trusts. Firewall them in that case too.
+
+Ignite's thin client / JDBC / ODBC connector (10800) and REST connector (11211) are switched off in
+both modes. Left on, as Ignite has them by default, they accept anyone who can connect, with no
+credentials. Tools that connect through them, Ignite's `control.sh` among them, cannot reach a Warp node.
+
 ---
 
 ### 4.7 Backend sets and enabled stores
@@ -2884,7 +2906,8 @@ after the table below for what actually protects against staleness in that case.
   its pre-commit answer for that one row until the TTL — a window of one backend round trip; every
   other write form is closed by the generation token. In a cluster the tokens are replicated, so the
   same rules hold across nodes; without `WARP_CLUSTER_ENABLED` each node has its own cache, also when
-  several instances run on one host: the embedded Ignite node then looks for no peers and none can join it.
+  several instances run on one host: the embedded Ignite node then looks for no peers, none can join it, and
+  its one listener is bound to loopback (ports: [§4.6](#cache-network-ports-firewall-them)).
 
 **Telling the cache what it cannot see.** A stored procedure, a trigger or a job inside the database
 changes tables without Warp reading the SQL that does it. There are three ways to say so.

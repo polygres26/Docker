@@ -193,6 +193,13 @@ Built from real, working mechanisms in [`WARP_GUIDE.md`](WARP_GUIDE.md) §4 and
    - `WARP_TLS_KEYSTORE`/`WARP_TLS_KEYSTORE_PASSWORD` — optional mutual TLS between cache-cluster
      peers (a trust domain independently configured from the client-facing and peer-gRPC TLS —
      see [`SECURITY.md`](SECURITY.md) §1.9).
+   - **Ports to firewall** — a clustered node listens on every interface on TCP **47500–47599**
+     (discovery) and **47100–47199** (communication), each taking the first free port of its range.
+     Allow both between the Warp nodes, in both directions, and from nowhere else. Without
+     `WARP_TLS_KEYSTORE` anyone who can reach them can join the cluster, read and change cached query
+     results, and receive the nodes' environment variables, database passwords included. Ignite's
+     thin client (10800) and REST (11211) connectors are off; an unclustered instance's only cache
+     listener is on loopback. Detail: [`WARP_GUIDE.md`](WARP_GUIDE.md#cache-network-ports-firewall-them).
 
    **No minimum node count is enforced anywhere in the code** — `WarpCluster.clusterSize()` simply
    reports the live Ignite node count with no quorum gating. A 2-node cluster runs, just without

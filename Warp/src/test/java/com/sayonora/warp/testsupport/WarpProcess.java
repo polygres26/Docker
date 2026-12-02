@@ -76,6 +76,10 @@ public final class WarpProcess implements AutoCloseable {
         new ProcessBuilder("kill", "-CONT", String.valueOf(process.pid())).inheritIO().start().waitFor();
     }
 
+    public long pid() {
+        return process.pid();
+    }
+
     public int metricsPort() {
         return metricsPort;
     }

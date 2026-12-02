@@ -190,7 +190,9 @@ cloud-native cluster discovery (`WARP_CLUSTER_DISCOVERY=static|s3|gcs|azure`), A
 backup placement (a cache entry's backup never lands in the same AZ as its primary -- live-proven
 by `WarpClusterAzBackupPlacementTest`, three real Ignite nodes, not a simulation), a
 configurable backup count (`WARP_CLUSTER_CACHE_BACKUPS`, default 1), and TLS between cache
-nodes (`WARP_TLS_KEYSTORE`) are all implemented and tested. What's genuinely still open: the
+nodes (`WARP_TLS_KEYSTORE`) are all implemented and tested. A clustered node listens on TCP
+47500–47599 and 47100–47199, which [must be firewalled](../docs/WARP_GUIDE.md#cache-network-ports-firewall-them)
+from everything but the other nodes. What's genuinely still open: the
 S3/GCS/Azure discovery finders are verified against the real Ignite classes but not yet exercised
 against real cloud storage (no cloud credentials available to test with), and AZ is
 operator-supplied (`WARP_AVAILABILITY_ZONE`) rather than auto-detected from cloud
