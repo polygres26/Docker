@@ -134,6 +134,15 @@ class CacheTransactionLiveTest {
                 assertEquals("changed,b", all(a));
                 assertTrue(hits(cacheStats(warp), "result") > before, "reads after a rollback are still served from the cache");
 
+                // --- 3b. DDL is part of a Postgres transaction: a read between it and the COMMIT must not outlive the COMMIT
+                try (Statement st = b.createStatement()) {
+                    st.executeUpdate("UPDATE " + TABLE + " SET v = 'ddl' WHERE v <> 'changed'");
+                    st.execute("CREATE TEMP TABLE txn_scratch (n int)");
+                }
+                assertEquals("changed,b", all(a), "not committed yet");
+                b.commit();
+                assertEquals("changed,ddl", all(a), "the commit must be visible, DDL in the transaction or not");
+
                 // --- 4. a locking read is never served from, or stored in, the cache
                 a.setAutoCommit(true);
                 for (int i = 0; i < 2; i++) {

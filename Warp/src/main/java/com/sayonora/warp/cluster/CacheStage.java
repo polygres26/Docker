@@ -787,18 +787,16 @@ public final class CacheStage implements PipelineStage {
     private void finishWrite(Statement statement, CacheSql.Kind kind) {
         WritePlan plan = planFor(statement, kind);
         SessionCacheContext session = statement.sessionCache();
-        if (kind == CacheSql.Kind.DDL && session != null) {
-            // DDL commits implicitly on Oracle and MySQL: what the transaction wrote so far is permanent
-            // now, so apply it before a later ROLLBACK can discard the record of it.
-            session.flush("implicit commit by DDL");
-        }
-        if (session != null && session.deferWrites() && kind != CacheSql.Kind.DDL) {
-            // Not final until COMMIT, and not real at all after ROLLBACK. Nobody else can see it yet, so
-            // their cached copies are still right; it is applied (or dropped) when the transaction ends.
-            session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("commit through Warp"));
+        if (session == null || !session.deferWrites()) {
+            plan.apply("write through Warp");
             return;
         }
-        plan.apply("write through Warp");
+        // Not final until COMMIT, and not real at all after ROLLBACK. Nobody else can see it yet, so
+        // their cached copies are still right; it is applied (or dropped) when the transaction ends.
+        session.recordPendingWrite(plan.touched, plan.everything, () -> plan.apply("commit through Warp"));
+        if (kind == CacheSql.Kind.DDL || kind == CacheSql.Kind.OPAQUE) {
+            session.possiblyCommitted("DDL or a procedure call");
+        }
     }
 
     /** What one write invalidates, worked out once and applied now or at COMMIT. */

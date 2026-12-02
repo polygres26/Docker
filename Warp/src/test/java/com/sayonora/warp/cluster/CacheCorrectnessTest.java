@@ -473,6 +473,46 @@ class CacheCorrectnessTest {
     }
 
     @Test
+    void ddlInATransactionThatIsNotAnImplicitCommitIsInvalidatedAgainAtCommit() throws Exception {
+        String t = table("orders");
+        CacheStage stage = stage(t);
+        Backend b = new Backend();
+        String sql = "select v from " + t;
+        SessionCacheContext session = new SessionCacheContext();
+
+        // Postgres and SQL Server: DDL is part of the transaction. A reader between the DDL and the COMMIT
+        // still sees, and re-caches, the old rows.
+        session.begin();
+        stage.handle(write("update " + t + " set v = 2").withSessionCache(session), b::update);
+        stage.handle(write("create temp table scratch (n int)").withSessionCache(session), b::update);
+        stage.handle(read(sql), b::read);
+        session.commit();
+        stage.handle(read(sql), b::read);
+        assertEquals(4, b.calls.get(), "what was re-cached before the COMMIT must be gone after it");
+    }
+
+    @Test
+    void aProcedureCallInATransactionInvalidatesAtOnceAndAgainHoweverItEnds() throws Exception {
+        String t = table("orders");
+        CacheStage stage = stage(t);
+        Backend b = new Backend();
+        String sql = "select v from " + t;
+        SessionCacheContext session = new SessionCacheContext();
+        session.setImplicitTransactions(true);
+        stage.handle(read(sql), b::read);
+
+        // The procedure may have committed inside itself (routine in Oracle PL/SQL): others must see that now,
+        // and a ROLLBACK afterwards cannot take it back.
+        stage.handle(write("call recalc()").withSessionCache(session), b::update);
+        stage.handle(read(sql), b::read);
+        assertEquals(3, b.calls.get(), "invalidated at once, without waiting for a COMMIT that may never be sent");
+
+        session.rollback();
+        stage.handle(read(sql), b::read);
+        assertEquals(4, b.calls.get(), "and again at the end, ROLLBACK included");
+    }
+
+    @Test
     void aReadThatStartedBeforeACommitCannotLeaveAStaleEntryBehind() throws Exception {
         String t = table("orders");
         CacheStage stage = stage(t);

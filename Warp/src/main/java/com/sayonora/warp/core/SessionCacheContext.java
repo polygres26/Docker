@@ -24,7 +24,8 @@ import org.slf4j.LoggerFactory;
  *       invalidation is applied when the transaction commits ({@link #commit()}) and dropped when it
  *       rolls back ({@link #rollback()}). Invalidating at statement time was wrong both ways: a
  *       rolled-back write still emptied the cache, and a read by another session between the write
- *       and the COMMIT could re-cache the OLD row, which then outlived the commit.</li>
+ *       and the COMMIT could re-cache the OLD row, which then outlived the commit. DDL and procedure
+ *       calls are the exception ({@link #possiblyCommitted}): they are invalidated at once as well.</li>
  *   <li>Until then this session must not read from, or write to, the cache for the tables it has
  *       changed ({@link #pendingTouches}): it has to see its own uncommitted writes, and nobody
  *       else may be handed them.</li>
@@ -43,6 +44,7 @@ public final class SessionCacheContext {
     private final List<Runnable> actions = new java.util.ArrayList<>();
     private final Set<String> pending = ConcurrentHashMap.newKeySet();
     private volatile boolean pendingEverything;
+    private volatile boolean mayBeCommitted;
     private volatile boolean explicitTransaction;
     private volatile boolean implicitTransactions;
     private volatile String keyScope = "";
@@ -75,41 +77,58 @@ public final class SessionCacheContext {
         return explicitTransaction || implicitTransactions;
     }
 
-    /** The transaction committed (or a statement committed it): apply everything it recorded. */
+    /** The transaction committed: apply everything it recorded. */
     public void commit() {
         explicitTransaction = false;
-        flush("commit");
-    }
-
-    /** The transaction rolled back: nothing it wrote is real, so nothing needs invalidating. */
-    public void rollback() {
-        explicitTransaction = false;
-        synchronized (actions) {
-            actions.clear();
-        }
-        pending.clear();
-        pendingEverything = false;
+        finish("commit", true);
     }
 
     /**
-     * Applies and clears whatever has been recorded so far WITHOUT ending the transaction. Used for
-     * DDL, which commits implicitly on Oracle and MySQL: after it, a later ROLLBACK must not be
-     * allowed to discard writes that are already permanent.
+     * The transaction rolled back: nothing it wrote is real, so nothing needs invalidating -- unless
+     * something in it may already have been committed ({@link #possiblyCommitted}).
      */
-    public void flush(String source) {
-        List<Runnable> toRun;
+    public void rollback() {
+        explicitTransaction = false;
+        finish("rollback", mayBeCommitted);
+    }
+
+    /**
+     * Something in this transaction may already be permanent, or may only become so at COMMIT: DDL
+     * commits implicitly on Oracle and MySQL but not on Postgres or SQL Server, and a stored procedure
+     * may COMMIT inside itself. So everything recorded so far is applied now AND stays recorded, to be
+     * applied again however the transaction ends. Invalidating twice only costs a cache miss.
+     */
+    public void possiblyCommitted(String why) {
+        mayBeCommitted = true;
+        run(recorded(), why);
+    }
+
+    private void finish(String how, boolean apply) {
+        List<Runnable> toRun = recorded();
         synchronized (actions) {
-            toRun = new java.util.ArrayList<>(actions);
             actions.clear();
         }
         pending.clear();
         pendingEverything = false;
+        mayBeCommitted = false;
+        if (apply) {
+            run(toRun, how);
+        }
+    }
+
+    private List<Runnable> recorded() {
+        synchronized (actions) {
+            return new java.util.ArrayList<>(actions);
+        }
+    }
+
+    private static void run(List<Runnable> toRun, String after) {
         for (Runnable action : toRun) {
             try {
                 action.run();
             } catch (RuntimeException e) {
                 // A cache problem must never fail the customer's COMMIT.
-                log.warn("cache invalidation after {} failed ({}); entries may stay until their TTL", source, e.toString());
+                log.warn("cache invalidation after {} failed ({}); entries may stay until their TTL", after, e.toString());
             }
         }
     }

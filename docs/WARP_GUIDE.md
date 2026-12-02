@@ -2855,10 +2855,13 @@ after the table below for what actually protects against staleness in that case.
   transaction bypass the cache (reason `in_transaction`) and never store anything, so a transaction's
   own uncommitted rows are never handed to another session; `WARP_CACHE_READS_IN_TRANSACTIONS=true`
   lets them be *answered* from the cache (never stored). A session that has written a table and not
-  committed reads that table from the backend (reason `pending_write`). DDL commits implicitly on
-  Oracle and MySQL, so it applies immediately and takes the earlier writes with it. orawire follows
+  committed reads that table from the backend (reason `pending_write`). orawire follows
   Oracle's model: every session is in an implicit transaction, ended by the client's commit flag, a
   `COMMIT` call, or a rollback.
+- **DDL and procedure calls inside a transaction** are invalidated **at once and again when the
+  transaction ends, rollback included**. DDL commits implicitly on Oracle and MySQL but not on
+  Postgres or SQL Server, and a procedure may `COMMIT` inside itself, so either moment alone would
+  leave stale entries behind.
 - **Stored procedures and anonymous blocks.** `CALL`, `EXEC`/`EXECUTE`, `DO`, `DECLARE` and a PL/SQL
   block may change any table, so each one invalidates **every** tier (a failed one too — it may have
   run half its body). That is correct but blunt; declaring the tables a procedure writes is the planned
