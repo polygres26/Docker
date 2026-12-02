@@ -65,9 +65,38 @@ final class OperationHandlers {
         return com.sayonora.warp.cluster.RowCache.key(store.tableToPgName(schema.tableName()), pk, sk);
     }
 
+    // Told the physical table of every table changed over DynamoDB, so that what SQL has cached over it goes too.
+    private volatile java.util.function.Consumer<String> sqlCacheListener;
+
+    void setSqlCacheListener(java.util.function.Consumer<String> listener) {
+        this.sqlCacheListener = listener;
+    }
+
     void invalidate(TableSchema schema, Map<String, AttributeValue> keyOrItem) {
         if (cache != null && keyOrItem != null) {
             cache.invalidate(cacheKeyFor(schema, keyOrItem));
+        }
+        tellSqlCaches(store.tableToPgName(schema.tableName()));
+    }
+
+    /** As {@link #invalidate} for the items the TTL sweeper deleted, each as {@code [pk, sk]}. */
+    void expired(TableSchema schema, List<String[]> keys) {
+        if (keys.isEmpty()) {
+            return;
+        }
+        String table = store.tableToPgName(schema.tableName());
+        if (cache != null) {
+            for (String[] key : keys) {
+                cache.invalidate(com.sayonora.warp.cluster.RowCache.key(table, key[0], schema.hasSortKey() ? key[1] : null));
+            }
+        }
+        tellSqlCaches(table);
+    }
+
+    private void tellSqlCaches(String physicalTable) {
+        java.util.function.Consumer<String> listener = sqlCacheListener;
+        if (listener != null) {
+            listener.accept(physicalTable);
         }
     }
 
@@ -226,7 +255,17 @@ final class OperationHandlers {
     // ------------------------------------------------------------------------------- tables
 
     private JsonObject deleteTable(JsonObject req) {
-        return tables.deleteTable(schemaFor(req));
+        TableSchema schema = schemaFor(req);
+        String table = store.tableToPgName(schema.tableName());
+        try {
+            return tables.deleteTable(schema);
+        } finally {
+            // Also after a failure: some shards may have dropped theirs.
+            if (cache != null) {
+                cache.invalidateTable(table);
+            }
+            tellSqlCaches(table);
+        }
     }
 
     private JsonObject updateTable(JsonObject req) {

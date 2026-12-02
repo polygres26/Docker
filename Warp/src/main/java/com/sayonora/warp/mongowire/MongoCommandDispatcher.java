@@ -33,7 +33,6 @@ final class MongoCommandDispatcher {
     private static final String VERSION = "7.0.0";
 
     private final PostgresDocumentStore store;
-    private final com.sayonora.warp.cluster.RowCache cache;
     private final com.sayonora.warp.core.SqlMetricsCollector sqlMetrics;
     private final CredentialStore credentials = new CredentialStore();
     private final MongoCrud crud;
@@ -52,9 +51,9 @@ final class MongoCommandDispatcher {
     MongoCommandDispatcher(PostgresDocumentStore store, com.sayonora.warp.cluster.RowCache cache,
             com.sayonora.warp.core.SqlMetricsCollector sqlMetrics) {
         this.store = store;
-        this.cache = cache;
         this.sqlMetrics = sqlMetrics;
-        this.crud = new MongoCrud(store, cache, (outcome, nanos) -> recordRttOutcome(outcome, nanos));
+        store.cacheRowsIn(cache);
+        this.crud = new MongoCrud(store, (outcome, nanos) -> recordRttOutcome(outcome, nanos));
         this.admin = new MongoAdmin(store);
     }
 

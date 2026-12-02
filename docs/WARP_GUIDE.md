@@ -1094,7 +1094,7 @@ serialisation failures between overlapping transactions surface as `TransactionC
 **TTL.** `UpdateTimeToLive` enables/disables expiry on a Number attribute holding epoch seconds (a partial
 expression index keeps the sweep cheap); `DescribeTimeToLive` reports `ENABLED`/`DISABLED`. A background
 sweeper on every Warp node deletes expired items in batches of 1000 on **every** host and drops them from the
-row cache. `WARP_DYNAMOWIRE_TTL_SWEEP_MS` (default 30000, `0` disables) sets the interval. As in DynamoDB
+row cache and from what SQL has cached over the table (§8.2.1). `WARP_DYNAMOWIRE_TTL_SWEEP_MS` (default 30000, `0` disables) sets the interval. As in DynamoDB
 expiry is not instantaneous: an expired item can be read until the next sweep (real DynamoDB: typically
 within 48 hours).
 
@@ -1165,6 +1165,11 @@ name is the Postgres schema and the collection name the table name (quoted, so `
 `InvalidNamespace 73`: database names with `/ \ . space " $ * < > : | ?`, longer than 63 bytes, or `pg_*`/`information_schema`/`public`; collection
 names containing `$`, longer than 63 bytes, starting with `__warp_`, and writes to `system.*`.
 
+*SQL access to a collection's table.* Read it from SQL; write documents through mongowire. mongowire reads `bson`, so a SQL `UPDATE` of
+`doc` is seen by SQL readers only: MongoDB clients keep getting the old document, and the next mongowire write of it replaces `doc`
+again, discarding the SQL change. A SQL `DELETE` does remove the document, but leaves its entries in `"<db>"."__warp_uk"` behind. Names
+are quoted identifiers, so SQL must write them as Postgres requires: `"test"."userProfiles"`, not `test.userProfiles`.
+
 *Evaluation.* Queries are not translated to SQL: documents are streamed from Postgres in keyset-paged chunks (no Postgres connection is held
 by an open cursor) and evaluated by a Java implementation of MongoDB's semantics (BSON type ordering and bracketing, array traversal, null vs
 missing, numeric equality across types, collation, natural order). A filter on `_id` (equality or `$in`) reads only the owning rows/hosts;
@@ -1207,7 +1212,8 @@ rows", so results of `limit`/`skip`/`$first` **without a sort** differ from a si
 recorded but not enforced; `$$NOW`-style server clocks are the JVM clock; `collStats`/`dbStats` sizes are estimates; `explain` reports COLLSCAN
 plans only; error *codes* of failing aggregation expressions follow MongoDB for common cases and may differ for rare ones (documented in
 `mongo_conformance/mongo_known.py`); `SCRAM-SHA-1` and x509 are not offered. Connection multiplexing and connect-time routing by `$db`
-(§4.8) are unchanged; the single-`_id` row cache is still invalidated on writes but no longer serves reads (it cannot carry BSON types).
+(§4.8) are unchanged; mongowire's writes invalidate what SQL has cached over a collection's table, including the single-`_id` row
+cache that serves SQL reads of `doc` (§8.2.1), but its own reads do not use that cache (a cached `doc` cannot carry BSON types).
 
 *Conformance.* `Warp/tests/python/mongo_conformance/` runs the same pymongo operations against a real `mongod:7.0` and against Warp
 (2,692 recorded steps: query operators over mixed types, sort, projection, every update operator, positional/array filters, upserts,
@@ -2862,7 +2868,8 @@ after the table below for what actually protects against staleness in that case.
   `/api/cache/stats` reports these under the bypass reason `not_cacheable`.
   Invalidated **synchronously**: any write — `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `REPLACE`,
   `TRUNCATE`, a writable CTE, DDL — drops every cached result that mentions a table the statement
-  names (matched by name anywhere in the text, so quoted and schema-qualified names count).
+  names (matched by name anywhere in the text, so quoted and schema-qualified names count). A write over MongoDB or
+  DynamoDB does the same for the collection's or item table (matched by the collection name, whatever its database).
   `WARP_CACHE_TTL_MS` (default 30s) is a backstop, not the primary mechanism.
 - **Generic-PK row cache** — exact-key point lookups (`SELECT ... WHERE pk_col = ?` covering every
   real JDBC primary-key column, discovered via `PrimaryKeyCatalog`) for tables with a real PK. Row
@@ -2870,10 +2877,11 @@ after the table below for what actually protects against staleness in that case.
   Oracle's uppercase vs. Postgres's lowercase identifier folding — this is exactly the mechanism that
   lets a pgwire `UPDATE` invalidate a row a mywire `SELECT` had cached. One entry holds every
   *variant* asked for that row (a different column list, a masked view, another user), so a masked
-  and an unmasked read of the same row never collide and a point write removes them all. An
-  `UPDATE`/`DELETE` whose WHERE clause is exactly the PK columns removes just that row. Every other
-  write to the table — including an `INSERT`, which also clears a cached "no such row" — drops the
-  table's PK entries.
+  and an unmasked read of the same row never collide and a point write removes them all, whether either
+  side wrote the schema or left it to the `search_path`. A single `UPDATE`/`DELETE` whose WHERE clause is
+  exactly the PK columns removes just that row (comments do not matter). Every other write to the table —
+  including an `INSERT`, which also clears a cached "no such row", and any MongoDB or DynamoDB write —
+  drops the table's PK entries.
 - **Shared `RowCache`** — dynamowire's and mongowire's fixed-shape physical row cache, ALSO read
   by `CacheStage`'s own SQL-side fast path when a SELECT matches dynamowire's `(pk, sk, item)` or
   mongowire's `(id, doc)` table shape (see below).
@@ -2997,18 +3005,41 @@ invalidated to match. pgwire is not affected.
 and `CacheStage`'s SQL fast path — not three separate caches. Keyed by physical table name + PK +
 optional sort key, default 30s TTL.
 
-- **dynamowire**: genuine reader AND writer. `GetItem` checks the cache before hitting Postgres;
-  `PutItem`/`UpdateItem`/`DeleteItem` explicitly invalidate the entry after a successful write
-  (write-through, not TTL-dependent). `Query`/`Scan` never touch this cache.
-- **mongowire**: writer/invalidator **only**. `insert`/`replace`/`update`/`delete`/`findAndModify`
-  invalidate the shared entry after a successful write — but mongowire's own `find` command does
-  **not** read or populate this cache at all yet (confirmed: no `cache.get()`/`cache.put()` anywhere
-  in mongowire's CRUD path). A Mongo-shaped row is only ever served from cache via `CacheStage`'s own
-  SQL-side `(id, doc)` pattern match — i.e. a pgwire/mywire/mssqlwire/orawire `SELECT doc FROM
-  "db"."coll" WHERE id = ?`, not mongowire's native `find`. The startup log line ("mongowire find
-  cache: enabled ... exact-_id find only") is accurate about invalidation and about *other* protocols
-  reading what mongowire wrote, but overstates mongowire's own read participation — worth knowing if
-  you're debugging why a repeated native Mongo `find` never shows a cache hit.
+- **dynamowire**: genuine reader AND writer. `GetItem` checks the cache before hitting Postgres. Every item
+  write (`PutItem`/`UpdateItem`/`DeleteItem`, batch, transaction, PartiQL, TTL expiry) removes the item's entry
+  after it succeeds, `DeleteTable` removes all of the table's, and each also drops the SQL result-cache and
+  generic-PK entries of the physical table. `Query`/`Scan` never touch any cache.
+- **mongowire**: invalidator **only**. Replacing, updating or deleting a document (`update`, `delete`,
+  `findAndModify`, `$merge`, TTL-index expiry) removes its shared entry after the write succeeds; `drop`,
+  `renameCollection` (both names), `$out` and `dropDatabase` remove every entry of the collections concerned.
+  All of these, and `insert`, also drop the SQL result-cache and generic-PK entries of the collection's table.
+  mongowire's own `find` neither reads nor fills any cache: it returns documents from the `bson` column, which a
+  cached `doc` cannot reproduce. A document is only ever served from the shared cache to SQL, through
+  `CacheStage`'s `(id, doc)` pattern match — a pgwire/mywire/mssqlwire/orawire
+  `SELECT doc FROM "db"."coll" WHERE id = ?`.
+- **SQL writes of shared rows.** A single `UPDATE`/`DELETE` whose WHERE clause is exactly the key removes that
+  one entry. Any other write that names such a table — another predicate, a writable CTE, `TRUNCATE`, DDL,
+  several statements — removes all of its entries. Comments do not matter. A collection named without its
+  database (through the `search_path`) is taken to be the collection of exactly that name in **every** database.
+- **Which tables are collections** is recorded in a replicated Ignite cache (`warp-document-tables`) as MongoDB
+  creates or writes them, so every node of a cluster recognises them, including one that has served no MongoDB
+  traffic.
+- **Document keys keep case.** The table in the key is `db.collection` exactly as Postgres holds it. SQL
+  identifiers resolve the way Postgres resolves them: a quoted part keeps its case, an unquoted one folds to
+  lower case, so `"test"."userProfiles"` and `"test"."UserProfiles"` are separate rows. `warp_invalidate`,
+  hints and the procedure map take names in any case; with the database (`test.userprofiles`) they reach that
+  collection, without it every collection of that name.
+- **Known gaps for documents** (a SQL read can return old data until the TTL):
+  - A SQL read of a document **row** that is already running when a write commits can still store the old row.
+    The shared rows have no generation token, so this applies to single-document writes and to the ones that
+    clear a whole collection (`drop`, `renameCollection`, `$out`, `dropDatabase`, a bulk SQL write). The result
+    cache and the generic-PK cache do not have this gap for whole-table invalidation.
+  - Writes that do not go through Warp, and the general limits above (a view, a trigger, a function that writes).
+  - SQL DDL that changes a collection's table without naming it, such as `DROP SCHEMA test CASCADE`.
+
+  The same row-cache race applies to DynamoDB items. In addition, SQL writes remove a DynamoDB item's shared row
+  only on a node that has itself served that table over DynamoDB since it started: unlike collections, which
+  tables are DynamoDB's is not yet shared across a cluster.
 
 **Translation cache** (`core/TranslationCache.java`) — an in-process, size-bounded (250 entries,
 `WARP_TRANSLATION_CACHE_SIZE`) LRU cache of `(fromDialect, toDialect, sqlText) → translated SQL`.
@@ -3071,8 +3102,8 @@ entirely, has no equivalent trigger-based invalidation path at all, Postgres-onl
 | mssqlwire | reader + writer | reader + writer | reader + writer | Same as pgwire |
 | orawire (Emulate/Bridge) | reader + writer | reader + writer | reader + writer | Same as pgwire |
 | **orawire (Relay)** | **none** | **none** | **none** | **Bypasses `CacheStage` and the entire shared pipeline — see callout below** |
-| dynamowire | — (never emits SQL through `CacheStage`) | — | reader + writer (GetItem/PutItem/UpdateItem/DeleteItem) | Query/Scan never touch any cache |
-| mongowire | — | — | writer/invalidator only | Native `find` does not read the cache (see above) |
+| dynamowire | invalidator only | invalidator only | reader + writer (GetItem and item writes) | Query/Scan never touch any cache |
+| mongowire | invalidator only | invalidator only | invalidator only | Native `find` does not read the cache (see above) |
 
 **The Relay exception, explicitly**: Relay mode (`WARP_ORACLE_BACKEND_MODE=native` /
 `WARP_MYWIRE_BACKEND_MODE=relay` / `WARP_MSSQLWIRE_BACKEND_MODE=relay`) is a raw byte pump straight
@@ -3679,14 +3710,14 @@ multi-AZ caveat) backs three independent caches, one per data shape:
 
 | Cache | Backs | Key | What it stores | Invalidated by |
 |---|---|---|---|---|
-| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | user/roles/attributes + tenant + backend + protocol + SQL + typed binds + per-table generation | full `ExecutionResult` (rows), via `ObjectOutputStream` | any write naming a `WARP_CACHE_TABLES` table, at commit inside a transaction, or declared with `warp_invalidate` / a hint / `WARP_CACHE_PROCEDURE_TABLES` (§8.2.1) |
-| `DynamoCache` | dynamowire | table + partition/sort key | the item's JSON | `PutItem`/`DeleteItem`/`UpdateItem` on that key |
-| `MongoCache` | mongowire | db + collection + `_id` | the `Document` object directly | `updateMany`/`deleteMany` on that `_id` |
+| `CacheStage`'s result cache | SQL frontends (pgwire/mywire/mssqlwire/orawire/gRPC) | user/roles/attributes + tenant + backend + protocol + SQL + typed binds + per-table generation | full `ExecutionResult` (rows), via `ObjectOutputStream` | any write naming a `WARP_CACHE_TABLES` table (over SQL, MongoDB or DynamoDB), at commit inside a transaction, or declared with `warp_invalidate` / a hint / `WARP_CACHE_PROCEDURE_TABLES` (§8.2.1) |
+| `DynamoCache` | dynamowire | table + partition/sort key | the item's JSON | an item write over DynamoDB or SQL, TTL expiry, `DeleteTable` (§8.2.1) |
+| `MongoCache` | SQL reads of a mongowire collection's `doc` by `id` | db + collection (case kept) + `_id` | the row's `doc` JSON | mongowire or SQL writes of the document or its collection (gaps: §8.2.1) |
 
 - **Opt-in, not automatic**: `WARP_CACHE_TABLES` (SQL) is a table allowlist — nothing is
   cached until named. `WARP_DYNAMOWIRE_CACHE_ENABLED`/`WARP_MONGOWIRE_CACHE_ENABLED`
-  default **on**, but only for exact-key lookups (`GetItem`, `find({_id: ...})`) — never a
-  `Scan`/`Query`/filtered `find`, since those have no single cache key to invalidate correctly.
+  default **on**, but only for exact-key lookups (`GetItem`, and SQL's `SELECT doc ... WHERE id = ?`
+  on a collection's table) — never a `Scan`/`Query` or mongowire's own `find`.
 - **`CacheStage` deliberately does *not* use a typed Ignite value** — tried it (to skip the
   manual `ObjectOutputStream` serialization below), and it crashed real requests: Ignite's
   reflective marshaller doesn't support Java `record` types (`ExecutionResult` is one). Reverted;

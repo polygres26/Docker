@@ -360,12 +360,6 @@ public final class CacheInvalidationListener implements AutoCloseable {
             return;
         }
         target.invalidateRows(rowTable, p.keys());
-        String lower = CacheStage.normalizeTable(rowTable);
-        if (!lower.equals(rowTable)) {
-            // mongowire keys case-preserved, CacheStage's SQL fast path lower-cases -- see
-            // CacheStage#rowCacheKeyFor. Both spellings are valid live entries for the same row.
-            target.invalidateRows(lower, p.keys());
-        }
     }
 
     private static final java.util.regex.Pattern LENIENT_TABLE = java.util.regex.Pattern.compile(

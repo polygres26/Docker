@@ -330,15 +330,13 @@ public final class Main {
                 : null;
         log.info("dynamowire GetItem cache: {} (WARP_DYNAMOWIRE_CACHE_ENABLED, default on; "
                         + "exact-key GetItem only, not Query/Scan; shared with a matching SQL "
-                        + "SELECT-by-primary-key via pgwire/mywire/mssqlwire/orawire, and with "
-                        + "mongowire's own exact-_id find on the same underlying table) ttlMs={}",
+                        + "SELECT-by-primary-key via pgwire/mywire/mssqlwire/orawire) ttlMs={}",
                 dynamoCacheEnabled ? "enabled" : "disabled", dynamoCacheTtlMs == null ? "30000" : dynamoCacheTtlMs);
         com.sayonora.warp.cluster.RowCache dynamoCache = dynamoCacheEnabled ? rowCache : null;
 
-        log.info("mongowire find cache: {} (WARP_MONGOWIRE_CACHE_ENABLED, default on; "
-                        + "exact-_id find only, not filtered find; shared with a matching SQL "
-                        + "SELECT-by-id via pgwire/mywire/mssqlwire/orawire, and with dynamowire's "
-                        + "own GetItem on the same underlying table) ttlMs={}",
+        log.info("mongowire row cache: {} (WARP_MONGOWIRE_CACHE_ENABLED, default on; "
+                        + "serves a SQL SELECT doc ... WHERE id = ? via pgwire/mywire/mssqlwire/orawire, "
+                        + "invalidated by mongowire writes; mongowire's own reads do not use it) ttlMs={}",
                 mongoCacheEnabled ? "enabled" : "disabled", mongoCacheTtlMs == null ? "30000" : mongoCacheTtlMs);
         com.sayonora.warp.cluster.RowCache mongoCache = mongoCacheEnabled ? rowCache : null;
 
@@ -862,16 +860,17 @@ public final class Main {
         if (options.mssqlwireNativeListenPort() != 0) {
             listenerExecutor.submit(() -> acceptMssqlWireLoop(options.withMssqlwireNativeListener(), pipelineStages, backendRegistry, sessionExecutor, roleAuthCache, connectionGate, auditLog));
         }
-        listenerExecutor.submit(() -> acceptMongoWireLoop(options, sessionExecutor, mongoCache, connectionGate, sqlMetrics, backendRegistry));
-        // Cross-protocol row-cache sharing, mongowire's half: unlike dynamowire's PgItemStore,
-        // PostgresDocumentStore's physical-table registry is a static field (it's constructed
-        // fresh per client session, so nothing else could be shared across sessions) -- so this
-        // can be wired immediately, with no server-instance handle to wait on.
+        // Both before the listener accepts anyone: a MongoDB write must reach what SQL has cached from the first one.
+        if (cacheStage != null) {
+            com.sayonora.warp.mongowire.MongoWireSessionHandler.setSqlCacheListener(cacheStage::storeWrote);
+        }
+        // Cross-protocol row-cache sharing, mongowire's half: the row cache itself records which tables are
+        // collections, so there is no mongowire server instance to wait for.
         if (cacheStage != null && mongoCache != null) {
             cacheStage.setRowCache(mongoCache);
-            cacheStage.setMongoRowTableLookup(com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTable);
             log.info("cross-protocol row cache: SQL SELECT-by-id against a mongowire collection now shares its cache entry");
         }
+        listenerExecutor.submit(() -> acceptMongoWireLoop(options, sessionExecutor, mongoCache, connectionGate, sqlMetrics, backendRegistry));
         int boltWirePort = parseIntEnv("WARP_BOLTWIRE_PORT", 7687);
         listenerExecutor.submit(() -> acceptBoltWireLoop(boltWirePort, backendRegistry, sessionExecutor, connectionGate, sqlMetrics));
 
@@ -890,6 +889,9 @@ public final class Main {
         try {
             DynamoWireServer dynamoWireServer = new DynamoWireServer(dynamoWirePort, backendRegistry, dynamoCache,
                     connectionGate, oauth, awsIamCredentials, sqlMetrics);
+            if (cacheStage != null) {
+                dynamoWireServer.setSqlCacheListener(cacheStage::storeWrote);
+            }
             dynamoWireServer.start();
             dynamoForMcp = dynamoWireServer;
             com.sayonora.warp.awswire.AwsWireBootstrap.register("dynamodb", dynamoWireServer.handler());
