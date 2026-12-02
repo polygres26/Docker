@@ -860,17 +860,17 @@ public final class Main {
         if (options.mssqlwireNativeListenPort() != 0) {
             listenerExecutor.submit(() -> acceptMssqlWireLoop(options.withMssqlwireNativeListener(), pipelineStages, backendRegistry, sessionExecutor, roleAuthCache, connectionGate, auditLog));
         }
-        listenerExecutor.submit(() -> acceptMongoWireLoop(options, sessionExecutor, mongoCache, connectionGate, sqlMetrics, backendRegistry));
-        // Cross-protocol row-cache sharing, mongowire's half: unlike dynamowire's PgItemStore,
-        // PostgresDocumentStore's physical-table registry is a static field (it's constructed
-        // fresh per client session, so nothing else could be shared across sessions) -- so this
-        // can be wired immediately, with no server-instance handle to wait on.
+        // Both before the listener accepts anyone: a MongoDB write must reach what SQL has cached from the first one.
+        if (cacheStage != null) {
+            com.sayonora.warp.mongowire.MongoWireSessionHandler.setSqlCacheListener(cacheStage::storeWrote);
+        }
+        // Cross-protocol row-cache sharing, mongowire's half: the row cache itself records which tables are
+        // collections, so there is no mongowire server instance to wait for.
         if (cacheStage != null && mongoCache != null) {
             cacheStage.setRowCache(mongoCache);
-            cacheStage.setMongoRowTableLookup(com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTable,
-                    com.sayonora.warp.mongowire.MongoWireSessionHandler::isKnownMongoTableInAnyCase);
             log.info("cross-protocol row cache: SQL SELECT-by-id against a mongowire collection now shares its cache entry");
         }
+        listenerExecutor.submit(() -> acceptMongoWireLoop(options, sessionExecutor, mongoCache, connectionGate, sqlMetrics, backendRegistry));
         int boltWirePort = parseIntEnv("WARP_BOLTWIRE_PORT", 7687);
         listenerExecutor.submit(() -> acceptBoltWireLoop(boltWirePort, backendRegistry, sessionExecutor, connectionGate, sqlMetrics));
 
@@ -889,6 +889,9 @@ public final class Main {
         try {
             DynamoWireServer dynamoWireServer = new DynamoWireServer(dynamoWirePort, backendRegistry, dynamoCache,
                     connectionGate, oauth, awsIamCredentials, sqlMetrics);
+            if (cacheStage != null) {
+                dynamoWireServer.setSqlCacheListener(cacheStage::storeWrote);
+            }
             dynamoWireServer.start();
             dynamoForMcp = dynamoWireServer;
             com.sayonora.warp.awswire.AwsWireBootstrap.register("dynamodb", dynamoWireServer.handler());

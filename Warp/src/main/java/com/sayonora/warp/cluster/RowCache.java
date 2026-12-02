@@ -1,5 +1,12 @@
 package com.sayonora.warp.cluster;
 
+import java.io.Serializable;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import javax.cache.processor.EntryProcessor;
+import javax.cache.processor.MutableEntry;
 import org.apache.ignite.IgniteCache;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,8 +35,13 @@ public final class RowCache {
     private static final Logger log = LoggerFactory.getLogger(RowCache.class);
 
     private static final String CACHE_NAME = "warp-row-cache";
+    private static final String DOCUMENT_TABLES_NAME = "warp-document-tables";
 
     private final IgniteCache<String, String> cache;
+    // Which tables are mongowire collections, for every node of the cluster: lower-cased collection name -> the
+    // "db.collection" tables of that name. A node that never served MongoDB traffic for a collection still has to
+    // recognise it in a SQL statement. Entries are never removed: knowing a dropped table costs nothing.
+    private final IgniteCache<String, HashSet<String>> documentTables;
 
     // Shared by every RowCache instance (dynamowire and mongowire each hold one, over the same Ignite cache).
     private static final java.util.concurrent.atomic.LongAdder HITS = new java.util.concurrent.atomic.LongAdder();
@@ -53,13 +65,14 @@ public final class RowCache {
         return cache.size(org.apache.ignite.cache.CachePeekMode.PRIMARY);
     }
 
-    private RowCache(IgniteCache<String, String> cache) {
+    private RowCache(IgniteCache<String, String> cache, IgniteCache<String, HashSet<String>> documentTables) {
         this.cache = cache;
+        this.documentTables = documentTables;
     }
 
     public static RowCache create(WarpCluster cluster, String ttlMillisSpec) {
         long ttl = ttlMillisSpec == null || ttlMillisSpec.isBlank() ? 30_000 : Long.parseLong(ttlMillisSpec);
-        return new RowCache(cluster.getOrCreateCache(CACHE_NAME, ttl));
+        return new RowCache(cluster.getOrCreateCache(CACHE_NAME, ttl), cluster.getOrCreateRegistryCache(DOCUMENT_TABLES_NAME));
     }
 
     public static String key(String physicalTable, String pk, String sk) {
@@ -78,6 +91,48 @@ public final class RowCache {
     /** The key of one document, shared by mongowire's invalidation and the SQL side. */
     public static String documentKey(String database, String collection, String idKey) {
         return key(documentTable(database, collection), idKey, null);
+    }
+
+    /** Records that this {@link #documentTable} is a mongowire collection; mongowire calls it before it writes one. */
+    public void addDocumentTable(String database, String collection) {
+        String table = documentTable(database, collection);
+        if (!isDocumentTable(table)) {
+            documentTables.invoke(collection.toLowerCase(Locale.ROOT), new AddDocumentTable(table));
+        }
+    }
+
+    /** Whether {@code table} ({@link #documentTable}, case included) is a collection's table, as far as any node knows. */
+    public boolean isDocumentTable(String table) {
+        int dot = table.indexOf('.');
+        if (dot < 0) {
+            return false;
+        }
+        Set<String> tables = documentTables.get(table.substring(dot + 1).toLowerCase(Locale.ROOT));
+        return tables != null && tables.contains(table);
+    }
+
+    /** The tables of every collection with this name, in any database and ignoring case: for a name that came without them. */
+    public List<String> documentTablesNamed(String collection) {
+        Set<String> tables = documentTables.get(collection.toLowerCase(Locale.ROOT));
+        return tables == null ? List.of() : List.copyOf(tables);
+    }
+
+    /** A named class, as {@link CacheStage}'s processors: Ignite marshals it, so a lambda will not do. */
+    private static final class AddDocumentTable implements EntryProcessor<String, HashSet<String>, Void>, Serializable {
+        private static final long serialVersionUID = 1L;
+        private final String table;
+
+        AddDocumentTable(String table) {
+            this.table = table;
+        }
+
+        @Override
+        public Void process(MutableEntry<String, HashSet<String>> entry, Object... args) {
+            HashSet<String> tables = entry.getValue() == null ? new HashSet<>() : new HashSet<>(entry.getValue());
+            tables.add(table);
+            entry.setValue(tables);
+            return null;
+        }
     }
 
     public String get(String key) {
@@ -131,7 +186,15 @@ public final class RowCache {
      * same-named table as well only costs a read.
      */
     public void invalidateTable(String physicalTable) {
-        String prefix = physicalTable + "|";
+        removeWithPrefix(physicalTable + "|", "table " + physicalTable);
+    }
+
+    /** As {@link #invalidateTable}, for every collection of one MongoDB database (dropDatabase). */
+    public void invalidateDatabase(String database) {
+        removeWithPrefix(documentTable(database, ""), "database " + database);
+    }
+
+    private void removeWithPrefix(String prefix, String what) {
         java.util.Set<String> doomed = new java.util.HashSet<>();
         try (var cursor = cache.query(new org.apache.ignite.cache.query.ScanQuery<String, String>(new TablePrefixFilter(prefix)))) {
             for (var entry : cursor) {
@@ -142,7 +205,7 @@ public final class RowCache {
             cache.removeAll(doomed);
             INVALIDATED_KEYS.add(doomed.size());
         }
-        log.debug("row cache invalidated {} row(s) of table {}", doomed.size(), physicalTable);
+        log.debug("row cache invalidated {} row(s) of {}", doomed.size(), what);
     }
 
     private static final class TablePrefixFilter implements org.apache.ignite.lang.IgniteBiPredicate<String, String> {

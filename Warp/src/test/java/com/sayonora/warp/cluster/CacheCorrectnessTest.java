@@ -633,6 +633,70 @@ class CacheCorrectnessTest {
         stage.handle(pkRead(t, 2, "v", AccessContext.ANONYMOUS), s -> { throw new SQLException("row 2 untouched"); });
     }
 
+    @Test
+    void anExactKeyWriteBehindAnotherStatementDoesNotNarrowThatOne() throws Exception {
+        String first = table("orders");
+        String second = table("items");
+        CacheStage stage = new CacheStage(cluster, List.of(), 30_000);
+        stage.setPrimaryKeyCatalog(Map.of(first, List.of("id"), second, List.of("id")));
+        AtomicInteger calls = new AtomicInteger();
+        stage.handle(pkRead(first, 2, "v", AccessContext.ANONYMOUS), s -> { calls.incrementAndGet(); return rows("old"); });
+
+        stage.handle(stmt("update " + first + " set v = 'all'; update " + second + " set v = ? where id = ?", AccessContext.ANONYMOUS,
+                SourceDialect.POSTGRES, List.of("x", 1)), s -> ExecutionResult.ofUpdate(1));
+        stage.handle(pkRead(first, 2, "v", AccessContext.ANONYMOUS), s -> { calls.incrementAndGet(); return rows("all"); });
+        assertEquals(2, calls.get(), "the first statement changed every row, whatever the last one's WHERE says");
+    }
+
+    @Test
+    void aPointWriteBehindACommentIsStillAPointWrite() throws Exception {
+        String t = table("orders");
+        CacheStage stage = pkStage(t);
+        AtomicInteger calls = new AtomicInteger();
+        stage.handle(pkRead(t, 1, "v", AccessContext.ANONYMOUS), s -> { calls.incrementAndGet(); return rows("a"); });
+        stage.handle(pkRead(t, 2, "v", AccessContext.ANONYMOUS), s -> { calls.incrementAndGet(); return rows("b"); });
+
+        stage.handle(stmt("/* app: billing */ update " + t + " set v = ? where id = ? -- by key", AccessContext.ANONYMOUS,
+                SourceDialect.POSTGRES, List.of("x", 1)), s -> ExecutionResult.ofUpdate(1));
+        stage.handle(pkRead(t, 1, "v", AccessContext.ANONYMOUS), s -> { calls.incrementAndGet(); return rows("x"); });
+        assertEquals(3, calls.get(), "row 1 refetched");
+        stage.handle(pkRead(t, 2, "v", AccessContext.ANONYMOUS), s -> { throw new SQLException("row 2 untouched"); });
+    }
+
+    @Test
+    void aSessionSeesItsOwnUncommittedChangeToADocumentRowItDidNotQualify() throws Exception {
+        String collection = table("people");
+        RowCache documents = RowCache.create(cluster, null);
+        documents.addDocumentTable("test", collection);
+        CacheStage stage = stage(table("unrelated"));
+        stage.setRowCache(documents);
+        AtomicInteger calls = new AtomicInteger();
+        BackendExecutor counted = s -> { calls.incrementAndGet(); return rows("{}"); };
+        String lookup = "select doc from test." + collection + " where id = ?";
+        Statement mine = stmt(lookup, AccessContext.ANONYMOUS, SourceDialect.POSTGRES, List.of("k"));
+        Statement otherRow = stmt(lookup, AccessContext.ANONYMOUS, SourceDialect.POSTGRES, List.of("k2"));
+        SessionCacheContext session = new SessionCacheContext();
+        session.setImplicitTransactions(true);
+
+        stage.handle(mine, counted::execute);
+        stage.handle(mine, counted::execute);
+        stage.handle(otherRow, counted::execute);
+        assertEquals(2, calls.get());
+
+        stage.handle(stmt("update " + collection + " set doc = ? where id = ?", AccessContext.ANONYMOUS, SourceDialect.POSTGRES,
+                List.of("{}", "k")).withSessionCache(session), s -> ExecutionResult.ofUpdate(1));
+        stage.handle(mine.withSessionCache(session), counted::execute);
+        assertEquals(3, calls.get(), "the writer reads its own change from the backend");
+        stage.handle(mine, counted::execute);
+        assertEquals(3, calls.get(), "others keep the committed row, and the uncommitted one was not cached over it");
+
+        session.commit();
+        stage.handle(mine, counted::execute);
+        assertEquals(4, calls.get(), "after COMMIT the row is gone");
+        stage.handle(otherRow, counted::execute);
+        assertEquals(4, calls.get(), "and only that row: the WHERE named it");
+    }
+
     // ---------------------------------------------------------------- wiring
 
     @Test

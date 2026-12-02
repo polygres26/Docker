@@ -1,6 +1,5 @@
 package com.sayonora.warp.mongowire;
 
-import com.sayonora.warp.cluster.RowCache;
 import java.sql.SQLException;
 import java.text.Collator;
 import java.util.ArrayList;
@@ -44,13 +43,11 @@ final class MongoCrud {
             "runtimeConstants", "$_requestReshardingResumeToken");
 
     private final PostgresDocumentStore store;
-    private final RowCache cache;
     private final java.util.function.BiConsumer<String, Long> rtt;
     private static final ConcurrentTtl TTL_SWEEPS = new ConcurrentTtl();
 
-    MongoCrud(PostgresDocumentStore store, RowCache cache, java.util.function.BiConsumer<String, Long> rtt) {
+    MongoCrud(PostgresDocumentStore store, java.util.function.BiConsumer<String, Long> rtt) {
         this.store = store;
-        this.cache = cache;
         this.rtt = rtt;
     }
 
@@ -287,16 +284,6 @@ final class MongoCrud {
             return keys;
         }
         return null;
-    }
-
-    private void invalidate(String db, String coll, BsonValue id) {
-        if (cache != null && id != null) {
-            try {
-                cache.invalidate(RowCache.documentKey(db, coll, PostgresDocumentStore.idKey(id)));
-            } catch (RuntimeException ignored) {
-                // cache is best effort
-            }
-        }
     }
 
     private void checkTxn(BsonDocument cmd) {
@@ -722,7 +709,6 @@ final class MongoCrud {
         public void replace(String db, String coll, BsonDocument oldDoc, BsonDocument newDoc) {
             try {
                 store.replace(db, coll, oldDoc, newDoc, store.meta(db, coll));
-                invalidate(db, coll, oldDoc.get("_id"));
             } catch (SQLException e) {
                 throw new SqlFailure(e);
             }
@@ -1165,7 +1151,6 @@ final class MongoCrud {
                 throw new MongoCmdException(10334, "Resulting document after update is larger than 16777216");
             }
             if (store.replace(db, coll, cur, next, meta)) {
-                invalidate(db, coll, cur.get("_id"));
                 return Outcome.CHANGED;
             }
             BsonDocument fresh = store.fetch(db, coll, cur.get("_id"));
@@ -1238,7 +1223,6 @@ final class MongoCrud {
                         BsonDocument d = it.next();
                         if (store.delete(db, coll, d, meta)) {
                             deleted++;
-                            invalidate(db, coll, d.get("_id"));
                             if (limit == 1) {
                                 break;
                             }
@@ -1364,7 +1348,6 @@ final class MongoCrud {
         if (target != null) {
             if (remove) {
                 store.delete(db, coll, target, meta);
-                invalidate(db, coll, target.get("_id"));
                 value = target;
                 lastError.put("n", new BsonInt32(1));
             } else {
@@ -1378,7 +1361,6 @@ final class MongoCrud {
                     }
                     validate(db, coll, meta, after, before, bypass);
                     if (store.replace(db, coll, before, after, meta)) {
-                        invalidate(db, coll, before.get("_id"));
                         break;
                     }
                     BsonDocument fresh = store.fetch(db, coll, before.get("_id"));

@@ -109,7 +109,7 @@ public final class DynamoWireServer {
             com.sayonora.warp.core.SqlMetricsCollector sqlMetrics) {
         this.store = store;
         this.handlers = new OperationHandlers(store, cache, sqlMetrics);
-        this.ttlSweeper = new TtlSweeper(store, cache, TtlSweeper.configuredIntervalMs());
+        this.ttlSweeper = new TtlSweeper(store, handlers, TtlSweeper.configuredIntervalMs());
         this.sqlMetrics = sqlMetrics;
         com.sayonora.warp.dynamowire.auth.SigV4Verifier sigV4Verifier =
                 new com.sayonora.warp.dynamowire.auth.SigV4Verifier(awsIamCredentials);
@@ -292,6 +292,12 @@ public final class DynamoWireServer {
     /** The request handler this server's own listener uses, so the unified AWS endpoint can dispatch to it in process. */
     public org.eclipse.jetty.server.Handler handler() {
         return server.getHandler();
+    }
+
+    /** Tells {@code listener} the physical table of every table changed over DynamoDB, so SQL results cached over it
+     * can be dropped. Set it before {@link #start}. */
+    public void setSqlCacheListener(java.util.function.Consumer<String> listener) {
+        handlers.setSqlCacheListener(listener);
     }
 
     public void start() throws Exception {

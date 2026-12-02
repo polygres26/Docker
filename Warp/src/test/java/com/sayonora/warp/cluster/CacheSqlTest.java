@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sayonora.warp.cluster.CacheSql.Kind;
+import com.sayonora.warp.cluster.CacheSql.TableName;
 import com.sayonora.warp.core.SourceDialect;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /** The lexical analysis behind the cache: what is a read, what is a write, what is opaque, what is safe to cache. */
@@ -87,6 +89,42 @@ class CacheSqlTest {
         String stripped = CacheSql.strip("update \"Orders\" set a = 1", false);
         assertTrue(stripped.contains("orders") && !stripped.contains("\""), stripped);
         assertTrue(CacheSql.strip("update `Orders` set a=1", true).contains("orders"));
+    }
+
+    private static Set<TableName> tableNames(String sql) {
+        return CacheSql.tableNames(CacheSql.code(sql, false));
+    }
+
+    private static TableName name(String schema, String table) {
+        return new TableName(schema, table);
+    }
+
+    @Test
+    void tableNamesAreResolvedAsPostgresDoes() {
+        assertTrue(tableNames("UPDATE \"test\".\"userProfiles\" SET a = 1").contains(name("test", "userProfiles")));
+        assertTrue(tableNames("update Test.Orders set a = 1").contains(name("test", "orders")));
+        assertTrue(tableNames("/* leading comment */ update only Orders set a = 1").contains(name(null, "orders")));
+        assertTrue(tableNames("with d as (delete from orders where a = 1 returning *) select * from d").contains(name(null, "orders")));
+        assertTrue(tableNames("truncate table a, \"B\" restart identity").containsAll(Set.of(name(null, "a"), name(null, "B"))));
+        assertTrue(tableNames("delete from a x using b y, c where x.id = y.id").containsAll(Set.of(name(null, "a"), name(null, "b"), name(null, "c"))));
+        assertTrue(tableNames("select * into backup from (a join b on a.id = b.id)")
+                .containsAll(Set.of(name(null, "backup"), name(null, "a"), name(null, "b"))));
+    }
+
+    @Test
+    void namesThatCannotBeTablesAreLeftOut() {
+        Set<TableName> insert = tableNames("insert into a (col_one, col_two) values (1, 'update b')");
+        assertTrue(insert.contains(name(null, "a")), insert.toString());
+        assertFalse(insert.stream().anyMatch(n -> n.table().startsWith("col_") || n.table().equals("b")), insert.toString());
+        Set<TableName> update = tableNames("update a set status = 'x', total = (select max(v) from c) where kind = 1 -- update b");
+        assertTrue(update.containsAll(Set.of(name(null, "a"), name(null, "c"))), update.toString());
+        assertFalse(update.stream().anyMatch(n -> Set.of("status", "total", "kind", "b").contains(n.table())), update.toString());
+    }
+
+    @Test
+    void oneStatementIsToldFromSeveral() {
+        assertTrue(CacheSql.isSingleStatement(CacheSql.code("update a set x = ';' ;", false)));
+        assertFalse(CacheSql.isSingleStatement(CacheSql.code("update a set x = 1; delete from b where id = ?", false)));
     }
 
     @Test

@@ -1,7 +1,13 @@
 package com.sayonora.warp.cluster;
 
 import com.sayonora.warp.core.SourceDialect;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -69,6 +75,18 @@ final class CacheSql {
      * @param backslashEscapes MySQL treats {@code \'} inside a string as an escaped quote
      */
     static String strip(String sql, boolean backslashEscapes) {
+        return blank(sql, backslashEscapes, false);
+    }
+
+    /**
+     * As {@link #strip}, but with names left as written, quotes and case included: for working out which table a
+     * write names, the way Postgres resolves it. {@code null} under the same conditions.
+     */
+    static String code(String sql, boolean backslashEscapes) {
+        return blank(sql, backslashEscapes, true);
+    }
+
+    private static String blank(String sql, boolean backslashEscapes, boolean namesAsWritten) {
         int n = sql.length();
         StringBuilder out = new StringBuilder(n);
         int i = 0;
@@ -116,7 +134,12 @@ final class CacheSql {
                     return null;
                 }
                 // A quoted identifier is a name: keep it, so a write to "Orders" still names orders.
-                out.append(' ').append(sql.substring(i + 1, end).toLowerCase(Locale.ROOT)).append(' ');
+                String name = sql.substring(i + 1, end);
+                if (namesAsWritten) {
+                    out.append('"').append(name).append('"');
+                } else {
+                    out.append(' ').append(name.toLowerCase(Locale.ROOT)).append(' ');
+                }
                 i = end + 1;
             } else if (c == '$') {
                 int tagEnd = sql.indexOf('$', i + 1);
@@ -133,11 +156,98 @@ final class CacheSql {
                     i++;
                 }
             } else {
-                out.append(Character.toLowerCase(c));
+                out.append(namesAsWritten ? c : Character.toLowerCase(c));
                 i++;
             }
         }
         return out.toString();
+    }
+
+    /** Whether {@link #code} holds a single statement (a trailing {@code ;} does not make two). */
+    static boolean isSingleStatement(String code) {
+        String trimmed = code.strip();
+        int semicolon = trimmed.indexOf(';');
+        return semicolon < 0 || semicolon == trimmed.length() - 1;
+    }
+
+    /** A table name as Postgres resolves it; {@code schema} is {@code null} when the statement did not give one. */
+    record TableName(String schema, String table) {
+    }
+
+    private static final Pattern TOKEN = Pattern.compile("\"[^\"]*\"|[\\p{L}_][\\p{L}\\p{N}_$]*|\\S");
+    // After one of these, the next name (and the next after each comma) stands where a table goes.
+    private static final Set<String> BEFORE_TABLE = Set.of("from", "join", "update", "into", "table", "truncate", "copy",
+            "merge", "using", "delete", "insert", "replace", "upsert");
+    private static final Set<String> BETWEEN = Set.of("only", "if", "not", "exists", "ignore", "low_priority", "delayed",
+            "high_priority", "quick", "concurrently", "temp", "temporary", "unlogged", "lateral", "overwrite");
+    private static final Set<String> AFTER_TABLES = Set.of("set", "where", "values", "select", "on", "returning", "when",
+            "group", "order", "limit", "having", "union", "except", "intersect", "window", "for", "default");
+
+    /**
+     * The names in {@link #code} that may be tables: every qualified one wherever it stands, and an unqualified one
+     * only where a table goes. Generous on purpose (a column written {@code alias.column} is listed too): the caller
+     * keeps the ones it knows to be tables, and one too many costs a cache miss.
+     */
+    static Set<TableName> tableNames(String code) {
+        Set<TableName> out = new LinkedHashSet<>();
+        List<String> tokens = new ArrayList<>();
+        for (var m = TOKEN.matcher(code); m.find(); ) {
+            tokens.add(m.group());
+        }
+        // Per parenthesis level: inside a list of tables, and expecting a table name next.
+        Deque<boolean[]> outer = new ArrayDeque<>();
+        boolean inList = false;
+        boolean wantName = false;
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            if (isName(token)) {
+                List<String> parts = new ArrayList<>(List.of(token));
+                while (i + 2 < tokens.size() && tokens.get(i + 1).equals(".") && isName(tokens.get(i + 2))) {
+                    parts.add(tokens.get(i + 2));
+                    i += 2;
+                }
+                if (parts.size() > 1) {
+                    out.add(new TableName(identifier(parts.get(parts.size() - 2)), identifier(parts.get(parts.size() - 1))));
+                    wantName = false;
+                    continue;
+                }
+                String word = token.toLowerCase(Locale.ROOT);
+                // Listed even when it reads as a keyword: some of those are legal table names.
+                if (wantName) {
+                    out.add(new TableName(null, identifier(token)));
+                }
+                if (BEFORE_TABLE.contains(word)) {
+                    inList = true;
+                    wantName = true;
+                } else if (AFTER_TABLES.contains(word)) {
+                    inList = false;
+                    wantName = false;
+                } else if (!BETWEEN.contains(word)) {
+                    wantName = false;
+                }
+            } else if (token.equals(",")) {
+                wantName = inList;
+            } else if (token.equals("(")) {
+                outer.push(new boolean[] {inList, wantName});
+                inList = wantName;
+            } else if (token.equals(")") && !outer.isEmpty()) {
+                inList = outer.pop()[0];
+                wantName = false;
+            } else if (token.equals(";")) {
+                outer.clear();
+                inList = false;
+                wantName = false;
+            } else if (token.equals("=")) {
+                inList = false;
+                wantName = false;
+            }
+        }
+        return out;
+    }
+
+    private static boolean isName(String token) {
+        char c = token.charAt(0);
+        return Character.isLetter(c) || c == '_' || (c == '"' && token.length() > 2);
     }
 
     /**

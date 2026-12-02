@@ -54,17 +54,13 @@ public final class MongoWireSessionHandler implements Runnable {
         return DriverManager.getConnection(url, user, password);
     }
 
-    /** Lets {@code CacheStage} (in a different package, and {@code PostgresDocumentStore} itself
-     * is package-private) recognize a SQL statement's target table as a mongowire collection --
-     * delegates to the store's static registry, populated across every session as collections are
-     * created. */
-    public static boolean isKnownMongoTable(String physicalTable) {
-        return PostgresDocumentStore.isKnownPhysicalTable(physicalTable);
-    }
-
-    /** As {@link #isKnownMongoTable}, for a name that carries no reliable case. */
-    public static boolean isKnownMongoTableInAnyCase(String physicalTable) {
-        return PostgresDocumentStore.isKnownPhysicalTableInAnyCase(physicalTable);
+    /**
+     * Tells {@code listener} the table ({@code db.collection}) of every collection changed over MongoDB in this process,
+     * by a client connection or the embedded entry point, so SQL results cached over it can be dropped. Set it before
+     * the listener accepts connections.
+     */
+    public static void setSqlCacheListener(java.util.function.Consumer<String> listener) {
+        PostgresDocumentStore.setSqlCacheListener(listener);
     }
 
     @Override
