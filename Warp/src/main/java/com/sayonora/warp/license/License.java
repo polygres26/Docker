@@ -40,9 +40,12 @@ public final class License {
 
     /** X.509 SubjectPublicKeyInfo, DER, base64 -- generated once, published here permanently.
      * Verifying a signature with this key proves nothing was forged; it reveals nothing that
-     * would let anyone forge a new one. */
-    private static final String PUBLIC_KEY_B64 =
-            "MCowBQYDK2VwAyEAciDIQE/bUrz8CfN70phvlGdwmh9FDrQqdlDSbW4oiWM=";
+     * would let anyone forge a new one.
+     *
+     * <p>Replaced in December 2026: licenses signed for the earlier key are refused and have to be
+     * reissued. */
+    static final String PUBLIC_KEY_B64 =
+            "MCowBQYDK2VwAyEAgSDojzZ0TSYjGkZQSSPb7Cgj+xEsRyEPlRl3DsMAFAY=";
 
     public static final int DEVELOPER_MAX_CONNECTIONS = 25;
     public static final int DEVELOPER_MAX_INSTANCES = 3;
@@ -136,6 +139,12 @@ public final class License {
      * genuine tamper/wrong-signer/expiry cases) without needing to fork a subprocess just to
      * control an environment variable. */
     static License fromKey(String key) {
+        return fromKey(key, PUBLIC_KEY_B64);
+    }
+
+    /** {@link #fromKey(String)} against a given verification key. Package-private: only tests, which sign
+     * with keys they generate themselves, pass anything but the shipped one. */
+    static License fromKey(String key, String publicKeyB64) {
         if (key == null || key.isBlank()) {
             log.info("license: no WARP_LICENSE_KEY set -- running as Developer edition "
                     + "(free forever, all features, capped at {} connections/instance, {} "
@@ -144,7 +153,7 @@ public final class License {
             return DEVELOPER;
         }
         try {
-            License parsed = verify(key);
+            License parsed = verify(key, publicKeyB64);
             if (parsed.expiresAt != null && parsed.expiresAt.isBefore(Instant.now())) {
                 log.warn("license: WARP_LICENSE_KEY for '{}' expired at {} -- falling back "
                         + "to Developer edition until it's renewed", parsed.licensedTo, parsed.expiresAt);
@@ -162,6 +171,10 @@ public final class License {
     }
 
     static License verify(String key) {
+        return verify(key, PUBLIC_KEY_B64);
+    }
+
+    static License verify(String key, String publicKeyB64) {
         int dot = key.indexOf('.');
         if (dot <= 0 || dot == key.length() - 1) {
             throw new IllegalArgumentException("malformed license key (expected payload.signature)");
@@ -169,7 +182,7 @@ public final class License {
         byte[] payloadBytes = Base64.getUrlDecoder().decode(key.substring(0, dot));
         byte[] signatureBytes = Base64.getUrlDecoder().decode(key.substring(dot + 1));
 
-        if (!verifySignature(payloadBytes, signatureBytes)) {
+        if (!verifySignature(payloadBytes, signatureBytes, publicKeyB64)) {
             throw new IllegalArgumentException("signature does not match -- key was altered or not "
                     + "signed by a genuine Warp Enterprise private key");
         }
@@ -183,10 +196,10 @@ public final class License {
         return new License(tier, licensedTo, expiresAt);
     }
 
-    private static boolean verifySignature(byte[] payloadBytes, byte[] signatureBytes) {
+    private static boolean verifySignature(byte[] payloadBytes, byte[] signatureBytes, String publicKeyB64) {
         try {
             PublicKey publicKey = KeyFactory.getInstance("Ed25519")
-                    .generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(PUBLIC_KEY_B64)));
+                    .generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(publicKeyB64)));
             Signature verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(publicKey);
             verifier.update(payloadBytes);
