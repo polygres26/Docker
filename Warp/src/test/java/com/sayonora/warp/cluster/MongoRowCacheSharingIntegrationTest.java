@@ -528,6 +528,8 @@ class MongoRowCacheSharingIntegrationTest {
                 .env("WARP_CACHE_TABLES", CACHE_TABLES)
                 .env("WARP_CLUSTER_ENABLED", "true")
                 .env("WARP_CLUSTER_SEED_NODES", "127.0.0.1:47500..47509")
+                // two nodes run on one host, so neither may claim the fixed default MCP port
+                .env("WARP_MCP_PORT", "0")
                 .env("WARP_OTEL_ENDPOINT", "disabled");
     }
 }
