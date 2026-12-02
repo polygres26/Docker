@@ -12,10 +12,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 
 /**
  * Stands in for the Oracle backend of orawire's PL/SQL path and records everything that reaches it. It
- * answers the two {@code ALL_ARGUMENTS} lookups for the procedures declared on it; it does not run PL/SQL.
+ * answers the two {@code ALL_ARGUMENTS} lookups for the procedures declared on it; it does not run PL/SQL, only
+ * hands out what {@link #answering} says an OUT parameter holds.
  * For tests of what Warp lets through, which is a question about what is sent, not about what Oracle does
  * with it -- tests of the latter need a real Oracle ({@link RealOracle}).
  */
@@ -29,6 +31,14 @@ public final class RecordingOracle {
     private final List<String> executed = new CopyOnWriteArrayList<>();
     /** Every SQL text prepared here, dictionary lookups included. */
     private final List<String> prepared = new CopyOnWriteArrayList<>();
+
+    private volatile Function<List<Object>, Object> outValue = in -> null;
+
+    /** What a call's OUT parameter reads back, given the values set on the call, in order. */
+    public RecordingOracle answering(Function<List<Object>, Object> outValue) {
+        this.outValue = outValue;
+        return this;
+    }
 
     /** Declares a procedure with the given number of {@code NUMBER} IN parameters. */
     public RecordingOracle procedure(String name, int inParams) {
@@ -75,7 +85,17 @@ public final class RecordingOracle {
     }
 
     private <T extends java.sql.Statement> T statement(Class<T> type, String preparedSql) {
+        List<Object> set = new ArrayList<>();
         return proxy(type, (method, args) -> {
+            if (method.equals("setObject")) {
+                set.add(args[1]);
+            }
+            if (method.equals("getObject")) {
+                return outValue.apply(set);
+            }
+            if (method.equals("getGeneratedKeys")) {
+                return proxy(ResultSet.class, (m, a) -> null); // empty: next() is false
+            }
             if (method.startsWith("execute")) {
                 executed.add(args != null && args.length > 0 && args[0] instanceof String sql ? sql : preparedSql);
             }
