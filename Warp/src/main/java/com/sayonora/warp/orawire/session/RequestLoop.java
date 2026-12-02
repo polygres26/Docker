@@ -1478,6 +1478,20 @@ public final class RequestLoop {
         return ExecutionResult.ofUpdate(0);
     }
 
+    /**
+     * @return {@code "commit"} or {@code "rollback"} if the statement ends the session's transaction, else null.
+     * {@code COMMIT FORCE} and {@code ROLLBACK FORCE} finish somebody else's in-doubt transaction, not this one.
+     */
+    private static String transactionEnd(String sql) {
+        String verb = sql == null ? "" : SqlTokens.firstWord(SourceDialect.ORACLE, sql);
+        if (!verb.equals("commit") && !verb.equals("rollback")) {
+            return null;
+        }
+        List<SqlTokens.Token> words = SqlTokens.tokenize(SourceDialect.ORACLE, sql);
+        boolean force = words != null && words.stream().limit(3).anyMatch(word -> word.is("force"));
+        return force ? null : verb;
+    }
+
     /** Keeps {@link #savepoints} in step with a statement that succeeded. */
     private void trackSavepoints(String sql, SavepointCommand command, boolean realOracle) {
         if (command == null) {
@@ -1618,6 +1632,8 @@ public final class RequestLoop {
         // row's real effect lands on the backend) even though it forgoes a real batch round trip's
         // efficiency. This loop runs exactly once, unchanged from before this fix, for every
         // non-batch Execute (request.bindRows always has exactly one entry then).
+        // COMMIT or ROLLBACK sent as a statement, rather than as the protocol's own call, ends the transaction too.
+        String transactionEnd = savepoint == null && xaTransaction == null ? transactionEnd(request.sqlText) : null;
         ExecutionResult result = null;
         long totalUpdateCount = 0;
         // Real bug, found live against a real Oracle JDBC thin driver client (ArrayIndexOutOfBounds
@@ -1674,13 +1690,26 @@ public final class RequestLoop {
                 // The statement committed itself (and anything pending before it).
                 reusablePipeline.sessionCache().commit();
             } else {
-                result = reusablePipeline.execute(statement);
+                boolean ran = false;
+                try {
+                    result = reusablePipeline.execute(statement);
+                    ran = true;
+                } finally {
+                    if (!ran && "commit".equals(transactionEnd)) {
+                        reusablePipeline.sessionCache().possiblyCommitted("failed COMMIT statement");
+                    }
+                }
             }
             totalUpdateCount += result.updateCount();
         }
         keepTransactionAfterError = false;
         if (xaTransaction == null) {
             trackSavepoints(request.sqlText, savepoint, authoritativeIsOracle);
+        }
+        if ("commit".equals(transactionEnd)) {
+            reusablePipeline.sessionCache().commit();
+        } else if ("rollback".equals(transactionEnd)) {
+            reusablePipeline.sessionCache().rollback();
         }
         // An Oracle client never says on a query whether it is in autocommit. With nothing uncommitted there
         // is nothing for SELECT warp_invalidate to wait for (and an autocommit client would never send the

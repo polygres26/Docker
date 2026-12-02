@@ -34,7 +34,9 @@ class CacheSqlTest {
         for (String sql : new String[] {"create table t (a int)", "alter table t add b int", "drop table t", "grant select on t to u", "comment on table t is 'x'"}) {
             assertEquals(Kind.DDL, kind(sql), sql);
         }
-        for (String sql : new String[] {"call p()", "exec p", "execute p", "do $$ begin end $$", "declare x int; begin null; end;", "begin p; end;"}) {
+        for (String sql : new String[] {"call p()", "exec p", "execute p", "do $$ begin end $$", "declare x int; begin null; end;", "begin p; end;",
+                "commit prepared 'tx-1'", "COMMIT  PREPARED 'tx-1';",
+                "commit force '1.2.3'", "commit work force '1.2.3'"}) {
             assertEquals(Kind.OPAQUE, kind(sql), sql);
         }
     }
@@ -44,7 +46,8 @@ class CacheSqlTest {
         assertEquals(Kind.READ, kind("select 1"));
         assertEquals(Kind.READ, kind("  (select 1) union (select 2)"));
         assertEquals(Kind.READ, kind("with a as (select 1) select * from a"));
-        for (String sql : new String[] {"set search_path = x", "show tables", "explain select 1", "commit", "begin", "begin transaction", "rollback", ""}) {
+        for (String sql : new String[] {"set search_path = x", "show tables", "explain select 1", "commit", "commit work", "commit comment 'force'", "begin", "begin transaction", "rollback",
+                "rollback prepared 'tx-1'", ""}) {
             assertEquals(Kind.OTHER, kind(sql), "'" + sql + "'");
         }
     }

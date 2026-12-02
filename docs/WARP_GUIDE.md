@@ -2857,7 +2857,10 @@ after the table below for what actually protects against staleness in that case.
   lets them be *answered* from the cache (never stored). A session that has written a table and not
   committed reads that table from the backend (reason `pending_write`). orawire follows
   Oracle's model: every session is in an implicit transaction, ended by the client's commit flag, a
-  `COMMIT` call, or a rollback.
+  commit or rollback call, or a `COMMIT` or `ROLLBACK` statement.
+- **Prepared and in-doubt transactions.** `COMMIT PREPARED` (Postgres) and `COMMIT FORCE` (Oracle)
+  invalidate **every** tier: the transaction may belong to another session, and the statement does not
+  say what it wrote. `ROLLBACK PREPARED` invalidates nothing.
 - **DDL and procedure calls inside a transaction** are invalidated **at once and again when the
   transaction ends, rollback included**. DDL commits implicitly on Oracle and MySQL but not on
   Postgres or SQL Server, and a procedure may `COMMIT` inside itself, so either moment alone would

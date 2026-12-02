@@ -59,6 +59,8 @@ final class CacheSql {
                     + "|@@identity|@@rowcount|\\b\\w+\\.(nextval|currval)\\b|next\\s+value\\s+for"
                     // Oracle package members can be referenced without parentheses (dbms_random.value).
                     + "|\\b(dbms|utl)_\\w+\\.\\w+");
+    private static final Pattern COMMIT_OF_ANOTHER = Pattern.compile(
+            "^\\s*commit\\s+(?:prepared|(?:work\\s+)?force)\\b");
     private static final Pattern BEGIN_BLOCK = Pattern.compile(
             "^\\s*begin\\s+(?!transaction\\b|tran\\b|work\\b|isolation\\b|read\\b|deferred\\b|immediate\\b|exclusive\\b)\\S");
 
@@ -222,6 +224,10 @@ final class CacheSql {
                 return Kind.DDL;
             case "call", "exec", "execute", "do", "declare":
                 return Kind.OPAQUE;
+            case "commit":
+                // COMMIT PREPARED (Postgres) and COMMIT FORCE (Oracle) publish the writes of a transaction that may
+                // belong to another session, and nothing in the statement says which tables those were.
+                return COMMIT_OF_ANOTHER.matcher(clean).find() ? Kind.OPAQUE : Kind.OTHER;
             case "begin":
                 return BEGIN_BLOCK.matcher(clean).find() ? Kind.OPAQUE : Kind.OTHER;
             case "with":
