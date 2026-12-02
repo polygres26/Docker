@@ -192,6 +192,10 @@ public final class RequestLoop {
     private final JdbcBackendExecutor terminalExecutor =
             new JdbcBackendExecutor(null, new com.sayonora.warp.core.access.OraclePgEmulationSessionInitializer());
     private final StatementPipeline reusablePipeline;
+    // A statement routed to a backend other than the session's own connection autocommits there unless this has a
+    // transaction open. It is opened by the first statement of the client's transaction that is not a plain read, and
+    // ends with it (see commitAll / rollbackRouted).
+    private final com.sayonora.warp.core.RoutingBackendExecutor routingExecutor;
     private final com.sayonora.warp.core.AccessContext accessContext;
     // Connect-time backend routing (the TNS service name / login user); see core/ConnectionRouter.
     private com.sayonora.warp.core.ConnectionRoute route = com.sayonora.warp.core.ConnectionRoute.UNROUTED;
@@ -240,12 +244,12 @@ public final class RequestLoop {
         this.failedStatementLog = new FailedStatementLog(options);
         this.failedStatementLog.ensureSchema();
         this.sqlMetrics = com.sayonora.warp.core.StatsCollectorStage.findIn(sharedStages);
-        this.reusablePipeline = new StatementPipeline(sharedStages,
-                new com.sayonora.warp.core.RoutingBackendExecutor(backendRegistry, terminalExecutor,
+        this.routingExecutor = new com.sayonora.warp.core.RoutingBackendExecutor(backendRegistry, terminalExecutor,
                 new com.sayonora.warp.xa.XaRecoveryLog(options),
                 com.sayonora.warp.core.RouterStage.shardRulesIn(sharedStages), com.sayonora.warp.core.RouterStage.tableShardRulesIn(sharedStages))
                 .withFederationSupport(com.sayonora.warp.core.RouterStage.statisticsStoreIn(sharedStages),
-                        com.sayonora.warp.core.RouterStage.planStoreIn(sharedStages)));
+                        com.sayonora.warp.core.RouterStage.planStoreIn(sharedStages));
+        this.reusablePipeline = new StatementPipeline(sharedStages, routingExecutor);
         // An Oracle session never autocommits on its own: a write stays uncommitted until the client sends
         // COMMIT. Tell the result cache, so it holds the write's invalidation back until then.
         this.reusablePipeline.sessionCache().setImplicitTransactions(true);
@@ -276,6 +280,7 @@ public final class RequestLoop {
                 }
             }
         } finally {
+            rollbackRouted(); // the session ends with whatever it did not commit
             if (nativeExecutor != null) {
                 nativeExecutor.close();
             }
@@ -402,6 +407,7 @@ public final class RequestLoop {
                         runShadow(replica::rollback, "rollback");
                     }
                 }
+                routingExecutor.endTransaction(false);
                 ResponseWriter.writeSuccessEnd(w, 0, openCursorId, callNumber);
             } else if (functionCode == FUNC_SESSION_NLS_SETUP) {
                 // A real distributed-database-link connection's native OCI client sends TWO
@@ -962,9 +968,18 @@ public final class RequestLoop {
         closeOpenCursor();
     }
 
+    private void rollbackRouted() {
+        try {
+            routingExecutor.endTransaction(false);
+        } catch (SQLException rollbackFailure) {
+            log.warn("rollback on a routed backend failed: {}", rollbackFailure.getMessage());
+        }
+    }
+
     private void rollbackAfterStatementError() {
         transactionDirty = false;
         reusablePipeline.sessionCache().rollback();
+        rollbackRouted();
         try {
             pgConnection.rollback();
         } catch (SQLException rollbackFailure) {
@@ -989,6 +1004,7 @@ public final class RequestLoop {
 
     private void commitAll() throws SQLException {
         transactionDirty = false;
+        boolean committed = false;
         try {
             if (xaTransaction != null) {
                 xaTransaction.commit();
@@ -1001,9 +1017,18 @@ public final class RequestLoop {
                     runShadow(replica::commit, "commit");
                 }
             }
+            committed = true;
         } finally {
             // Also when the COMMIT threw: it may have applied on some backends, and over-invalidating
-            // only costs a cache miss.
+            // only costs a cache miss. (Before the routed rollback, which would drop what is to be invalidated.)
+            if (!committed) {
+                reusablePipeline.sessionCache().commit();
+                rollbackRouted();
+            }
+        }
+        try {
+            routingExecutor.endTransaction(true); // the routed part, after the session's own backend
+        } finally {
             reusablePipeline.sessionCache().commit();
         }
     }
@@ -1436,6 +1461,20 @@ public final class RequestLoop {
             return;
         }
 
+        OracleTransactionStatements.Kind kind = cacheCommand
+                ? OracleTransactionStatements.Kind.OTHER : OracleTransactionStatements.of(request.sqlText);
+        boolean endsTransaction = kind == OracleTransactionStatements.Kind.COMMIT
+                || kind == OracleTransactionStatements.Kind.ROLLBACK;
+        // COMMIT / ROLLBACK written as statements: the session's own connection would take them, but they have to
+        // reach routed backends too, and a session routed elsewhere must not run them on the default one.
+        if (endsTransaction && (!route.permitsDefault() || routingExecutor.hasTransactionBranches())) {
+            endTransactionByStatement(kind, request, w, callNumber);
+            return;
+        }
+        if (kind == OracleTransactionStatements.Kind.DDL && routingExecutor.inTransaction()) {
+            commitAll(); // Oracle commits before DDL; no engine runs it inside a distributed transaction either
+        }
+
         int[] bindTypes = null;
         if (request.sqlText != null) {
             bindTypes = new int[request.bindParams.size()];
@@ -1503,11 +1542,16 @@ public final class RequestLoop {
         boolean canMultiplex = pgConnection.multiplexing() && !dual && replicaConnections.isEmpty() && xaTransaction == null;
         // (SELECT warp_invalidate(...) looks like a pure read, but it belongs to the client's transaction:
         // committing on its behalf would invalidate before the client's own COMMIT.)
-        boolean pureRead = canMultiplex && !transactionDirty && !cacheCommand
-                && (HOLD_FUNCTION_WRITES
-                        ? com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.ORACLE, request.sqlText)
-                        : com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText));
-        boolean useNativeAutocommit = (wantsCommit || pureRead) && !dual && replicaConnections.isEmpty() && xaTransaction == null;
+        boolean plainRead = HOLD_FUNCTION_WRITES
+                ? com.sayonora.warp.core.SessionStatePins.isReadWithoutSideEffects(SourceDialect.ORACLE, request.sqlText)
+                : com.sayonora.warp.core.SessionStatePins.isPureRead(SourceDialect.ORACLE, request.sqlText);
+        boolean pureRead = canMultiplex && !transactionDirty && !cacheCommand && plainRead;
+        if (!wantsCommit && !plainRead && !cacheCommand && kind == OracleTransactionStatements.Kind.OTHER
+                && !routingExecutor.inTransaction()) {
+            routingExecutor.beginTransaction();
+        }
+        boolean useNativeAutocommit = (wantsCommit || pureRead) && !dual && replicaConnections.isEmpty() && xaTransaction == null
+                && !routingExecutor.inTransaction();
         // A real DML array-execute (the JDBC driver's PreparedStatement.addBatch()/executeBatch(), confirmed
         // live -- see ExecuteRequest#bindRows's own javadoc) carries one bind row per batched
         // statement. This codebase's execution pipeline has no native JDBC-batch path, so each row
@@ -1593,13 +1637,20 @@ public final class RequestLoop {
                 pgConnection.releaseIfIdle();
             }
         }
+        // The client asked for this execute to commit (for a query that only matters to warp_invalidate and to a
+        // transaction on a routed backend), or it was DDL, which commits itself.
+        boolean commitNow = wantsCommit && !useNativeAutocommit
+                && (!result.isQuery() || cacheCommand || routingExecutor.inTransaction());
+        if (commitNow || (!wantsCommit && kind == OracleTransactionStatements.Kind.DDL)) {
+            commitAll();
+        } else if (endsTransaction) {
+            // it ran on the session's own connection, and there was nothing routed to end with it
+            routingExecutor.endTransaction(kind == OracleTransactionStatements.Kind.COMMIT);
+            transactionDirty = false;
+        }
         openCursorId = nextCursorId++;
         if (bindTypes != null) {
             statementSignatures.put(openCursorId, new StatementSignature(request.sqlText, bindTypes));
-        }
-
-        if (cacheCommand && result.isQuery() && wantsCommit && !useNativeAutocommit) {
-            commitAll(); // the client asked for this execute to commit, so the invalidation is due now
         }
         if (result.isQuery()) {
             openColumns = toColumnMetadata(result.columns(), usedNativeOciExecuteFallback, request.sqlText);
@@ -1680,10 +1731,6 @@ public final class RequestLoop {
                 }
             }
         } else {
-
-            if (wantsCommit && !useNativeAutocommit) {
-                commitAll();
-            }
             if (usedNativeOciExecuteFallback) {
                 // Real bug this fixes, found live: this DDL/DML (non-query) success path always
                 // used the generic writeSuccessEnd shape (tag 4, TtcConstants.MSG_TYPE_ERROR with
@@ -1712,6 +1759,36 @@ public final class RequestLoop {
             } else {
                 ResponseWriter.writeSuccessEnd(w, totalUpdateCount, openCursorId, callNumber);
             }
+        }
+    }
+
+    private void endTransactionByStatement(OracleTransactionStatements.Kind kind, ExecuteRequest request, TtcWriter w,
+            int callNumber) throws SQLException {
+        if (kind == OracleTransactionStatements.Kind.COMMIT) {
+            commitAll();
+        } else {
+            transactionDirty = false;
+            reusablePipeline.sessionCache().rollback();
+            if (xaTransaction != null) {
+                xaTransaction.rollback();
+            } else {
+                pgConnection.rollback();
+                if (oracleConnection != null) {
+                    runShadow(oracleConnection::rollback, "rollback");
+                }
+                for (Connection replica : replicaConnections) {
+                    runShadow(replica::rollback, "rollback");
+                }
+            }
+            routingExecutor.endTransaction(false);
+        }
+        lastRewrittenSqlText = request.sqlText;
+        openCursorId = nextCursorId++;
+        statementSignatures.put(openCursorId, new StatementSignature(request.sqlText, new int[0]));
+        if (usedNativeOciExecuteFallback) {
+            w.writeRaw(nativeOciDdlDmlSuccessResponseFor(request.sqlText, 0));
+        } else {
+            ResponseWriter.writeSuccessEnd(w, 0, openCursorId, callNumber);
         }
     }
 
@@ -2009,6 +2086,9 @@ public final class RequestLoop {
             if (wantsCommit(request)) {
                 try {
                     oracle.commit();
+                    if (routingExecutor.inTransaction()) {
+                        commitAll();
+                    }
                 } finally {
                     reusablePipeline.sessionCache().commit();
                 }

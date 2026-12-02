@@ -584,8 +584,7 @@ Warp used to be Postgres-only end to end, by explicit design (`BackendRegistry`/
 are now real second/third/fourth backend engines** — not just something orawire's/mssqlwire's/
 mywire's own wire-protocol frontends decode against, but real `WARP_BACKENDS` targets Warp
 connects to, routes plain SQL to (read AND write), federates `JOIN`s against (§4.3), and
-coordinates real `XAResource`-based 2PC transactions with (Oracle and SQL Server; MySQL's own
-driver has no support for the 2PC path specifically — see below).
+coordinates real `XAResource`-based 2PC transactions with (SQL Server's not live-verified — see below).
 
 **`BackendDriverRegistry`** is the one place a real driver class gets chosen from a
 `BackendTarget`'s own `jdbcUrl` prefix — `ShardJoinExecutor`, `SchemaFederationStage`,
@@ -653,6 +652,10 @@ along the way — this project's own established discipline, not a claim taken o
   `DBA_2PC_PENDING`/`PENDING_TRANS$`/`DBMS_SYSTEM` before any schema can participate in a
   distributed transaction at all — undocumented anywhere in this project until now, worth calling
   out explicitly for anyone deploying this for real.
+- Those prerequisites are for a transaction that spans **two or more** routed backends. One that reaches a single routed
+  backend is committed in one phase, without a prepare, so it works on a Postgres left at
+  `max_prepared_transactions=0` (before this was fixed, every such transaction failed at `COMMIT`). Verified on Postgres
+  and MySQL (`BackendTransactionLiveTest`), not on Oracle or SQL Server.
 
 **MongoDB was attempted and reverted — a real, unresolved blocker, not started work.** MongoDB
 isn't JDBC/SQL at all, so the JDBC-based approach above doesn't apply; the real path tried was
@@ -2402,14 +2405,24 @@ backend, and `connectionRouting` (mode + routes).
 
 **Per-frontend notes.** `USE db` (mywire, mssqlwire) and `COM_INIT_DB` re-resolve the route; in native passthrough modes
 (`WARP_MYWIRE_BACKEND`, `WARP_MSSQLWIRE_BACKEND`) `USE` still runs on the real backend. orawire native relay mode
-(dual-exec Oracle authority) bypasses Warp's pipeline and is not routed. orawire multi-statement transactions on a
-non-default backend are autocommit per statement (same as rule-routed statements today), and each orawire statement
-still transiently borrows a connection to the default backend, so `default` must be reachable. mongowire: the `$db`
+(dual-exec Oracle authority) bypasses Warp's pipeline and is not routed. Each orawire statement still transiently
+borrows a connection to the default backend, so `default` must be reachable. mongowire: the `$db`
 also becomes the Postgres schema, so it must match `[A-Za-z0-9_]+` and not start with `pg_` (use an explicit route for
 backends named like `pg_east`); documents live on the routed backend, a set hashes them by `_id` across its Postgres
 members; only Postgres backends can host documents/graphs. boltwire: routes match on the database name only (no user
 is authenticated by Bolt); graph data lives on the routed Postgres. Session `SET`s are replayed only on the default
-backend's connection; on other backends each statement uses a fresh pooled connection.
+backend's connection; on other backends each statement outside a transaction uses a fresh pooled connection.
+
+**Transactions on routed backends** (connect-time routes, backend sets and router rules; pgwire, mywire, mssqlwire,
+orawire). A client's transaction covers the statements that leave the default backend too: Warp opens one XA branch per
+backend at the first statement that needs it, and the client's `COMMIT`/`ROLLBACK` (or disconnect, which rolls back) ends
+them all. One routed backend is committed in one phase; two or more need two-phase commit (§4.4). The default backend's
+own connection is committed first and on its own, so a transaction that writes there **and** on a routed backend is not
+atomic across the two. orawire opens the branch at the first statement of a transaction that is not a plain read (see
+`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`); DDL commits what is pending and runs outside the branch, as on Oracle; and, as on
+its default backend, a failed statement rolls the whole transaction back. Verified with each protocol's JDBC driver
+against MySQL and Postgres backends reached by connect-time route and by schema router rule
+(`BackendTransactionLiveTest`); not through a backend set of several members, nor against routed Oracle or SQL Server.
 
 **Multiplexing (`WARP_MULTIPLEX_SESSIONS`).** The session lease only ever holds the *default* backend's connection; other
 backends always use per-statement pooled connections or the session's transaction map, so nothing is shared between
@@ -2607,7 +2620,23 @@ Each Bridge pool connects using that engine's own `WARP_ORACLE_*`/`WARP_MYSQL_*`
 host/port/database config and a single shared service-account credential (`_USER`/`_PASSWORD`),
 same as that frontend's Relay-mode backend config. Unlike Relay's 1-raw-socket-per-session relay,
 Bridge pools a small, bounded number of real JDBC connections shared across many client sessions —
-many-to-few, the same shape each frontend's own Emulate-mode Postgres pool already uses.
+many-to-few, the same shape each frontend's own Emulate-mode Postgres pool already uses. In mywire and
+mssqlwire the statements themselves run on the backend's ordinary pool (`WARP_POOL_MAX_SIZE`); the dedicated
+bridge pool of the table serves mywire's prepare-time metadata lookup and MCP.
+
+**Transactions in mywire and mssqlwire Bridge.** The client's transaction statements reach the backend as written,
+and Warp keeps the session on one backend connection for as long as the backend reports an open transaction or
+autocommit off (MySQL: the server status flags; SQL Server: `@@TRANCOUNT` and `IMPLICIT_TRANSACTIONS`), then returns
+it to the pool. So `COMMIT AND CHAIN`, savepoints, implicit commits by DDL and nested `BEGIN TRAN` mean what they mean
+on the backend. An isolation level the session sets keeps its connection until disconnect, which discards it. If the
+backend connection dies with a transaction on it, Warp closes the client's connection. A held connection counts
+against `WARP_POOL_MAX_SIZE`, so size that for concurrent open transactions. Other session state (`USE`, session
+variables, temporary tables, `LOCK TABLES`, SQL Server `SET` options) is **not** kept from one statement to the next
+outside a transaction. On SQL Server a batch that opens a transaction and also does other things
+(`BEGIN TRAN; INSERT ...`) is still sent as a prepared batch, for which SQL Server can be expected to raise error 266;
+send the `BEGIN TRAN` on its own. TDS transaction-manager requests (.NET's `SqlConnection.BeginTransaction`) are not supported. Verified
+against MySQL with Connector/J (`BackendTransactionLiveTest`); the SQL Server side has **not** been run against a real
+SQL Server.
 
 Bridge mode's client-facing login is always a SEPARATE credential from its backend pool's: the
 client authenticates against Warp's own `CredentialStore` (`WARP_AUTH_USER`/`WARP_AUTH_PASSWORD`,
@@ -2950,7 +2979,8 @@ along with the rest of the cache.
 **A writing function and `ROLLBACK`** (not cache-specific): on pgwire, mywire and mssqlwire, `ROLLBACK`
 undoes what a function called from a `SELECT` (or a SQL Server `EXEC`) wrote, also when that call is the
 first thing the transaction does (limits under *Connection multiplexing*; verified against a Postgres
-backend, `FunctionWriteTransactionLiveTest`). **orawire does not by default:** with autocommit off, such a
+backend, `FunctionWriteTransactionLiveTest`, and against routed MySQL and Postgres backends and mywire Bridge on
+MySQL, `BackendTransactionLiveTest`). **orawire does not by default:** with autocommit off, such a
 `SELECT` issued before any other write of the transaction is committed immediately. See
 `WARP_ORAWIRE_HOLD_FUNCTION_WRITES` under *Connection multiplexing*.
 
@@ -3146,8 +3176,8 @@ backend connection for its whole life: Warp borrows one **when a statement or tr
 (after the firewall, QoS and cache stages, so a cache hit or a rejected statement never borrows) and returns it
 **as soon as the response is computed**, unless the session holds state that lives on that one physical
 connection. Hundreds of mostly-idle clients then share `WARP_POOL_MAX_SIZE=10` connections. The HTTP frontends (including pubsubwire, which never holds a connection across a long poll, a StreamingPull stream, a push request or an idle wait -- every poll, ack, publish and lease is one short borrow; the streams share one pump per subscription -- and gcswire, whose uploads borrow a connection per data chunk and never hold one while a client trickles a body, and the awswire services -- SNS, Kinesis, Secrets Manager, SSM, KMS, STS -- which borrow one pooled connection per short statement or transaction, never across an outbound SNS delivery, a SubscribeToShard stream or a KMS call, and never nest a second borrow inside a transaction) and
-gRPC already borrowed per request; native-proxy modes (orawire `NativeSessionRelay`, mywire/mssqlwire native
-backend) are a byte relay or a dedicated connection and are unchanged.
+gRPC already borrowed per request; the Relay modes are a byte relay on a dedicated connection and are unchanged;
+mywire/mssqlwire Bridge borrows per statement and holds the connection for the length of a transaction (§8.1.2).
 
 **What pins a session** (it keeps its connection until the state is gone):
 

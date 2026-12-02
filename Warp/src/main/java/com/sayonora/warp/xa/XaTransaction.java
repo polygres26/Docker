@@ -89,6 +89,10 @@ public final class XaTransaction {
     }
 
     public void commit() throws SQLException {
+        if (resources.size() == 1) {
+            commitOnePhase();
+            return;
+        }
         List<Xid> xids = branchXids;
         List<Integer> votes = new ArrayList<>(resources.size());
         SQLException prepareFailure = null;
@@ -163,6 +167,33 @@ public final class XaTransaction {
                 rearmOrReset();
                 throw wrap("commit", e);
             }
+        }
+        rearmOrReset();
+    }
+
+    /**
+     * A single branch needs no vote: XA lets the coordinator commit it in one phase. That is also the only way to commit
+     * on a backend that is not set up for two-phase commit (a stock Postgres has {@code max_prepared_transactions=0}).
+     * Nothing can be left in doubt, so nothing goes to the recovery log.
+     */
+    private void commitOnePhase() throws SQLException {
+        XAResource resource = resources.get(0);
+        Xid xid = branchXids.get(0);
+        try {
+            resource.end(xid, XAResource.TMSUCCESS);
+        } catch (XAException e) {
+            rollbackBranches(branchXids);
+            rearmOrReset();
+            throw wrap("end", e);
+        }
+        try {
+            resource.commit(xid, true);
+        } catch (XAException e) {
+            // the backend's own error, where there is one, so the client sees its SQLSTATE (a deferred constraint, a
+            // serialization failure); the branch is gone with its connection
+            SQLException failure = e.getCause() instanceof SQLException cause ? cause : wrap("commit", e);
+            rearmOrReset();
+            throw failure;
         }
         rearmOrReset();
     }

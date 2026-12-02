@@ -72,6 +72,10 @@ public final class SessionCacheContext {
         this.implicitTransactions = implicitTransactions;
     }
 
+    public boolean implicitTransactions() {
+        return implicitTransactions;
+    }
+
     /** True when a write made now is not final until a later COMMIT. */
     public boolean deferWrites() {
         return explicitTransaction || implicitTransactions;

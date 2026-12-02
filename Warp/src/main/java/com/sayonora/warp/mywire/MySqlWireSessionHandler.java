@@ -75,6 +75,9 @@ public final class MySqlWireSessionHandler implements Runnable {
     // temp tables, LAST_INSERT_ID(), ...). See SessionConnectionLease. Prepared statements are client-side
     // (statement id -> SQL text) and re-executed per COM_STMT_EXECUTE, so they need no pin.
     private final com.sayonora.warp.core.SessionConnectionLease lease;
+    // Native (bridge) mode: the session's connection to the real MySQL backend, held for as long as MySQL says a
+    // transaction is open on it; see NativeBackendSession. Null in translated mode, which uses the lease above.
+    private final com.sayonora.warp.core.NativeBackendSession nativeSession;
     private boolean inTransaction;
     // "SET autocommit = 0" (what mysql-connector-j / pymysql send for autocommit=false): MySQL starts the
     // transaction at the next statement, not at the SET. Tracked as a mode, so an idle autocommit=0 client holds
@@ -143,6 +146,23 @@ public final class MySqlWireSessionHandler implements Runnable {
         this.terminalExecutor.bindLease(lease);
         this.routingExecutor.withSessionStatePredicate(
                 () -> lease.hasSettings() || lease.isPinned() || lease.inTransaction());
+        this.nativeSession = options.mywireNativeBackend() && backendRegistry != null
+                ? new com.sayonora.warp.core.NativeBackendSession(backendRegistry, nativeBackendName(options),
+                        MySqlNativeTransactions.ENGINE, routingExecutor)
+                : null;
+    }
+
+    private static String nativeBackendName(ServerOptions options) {
+        return options.mywireNativeViaDualPort()
+                ? com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DUAL_PORT_NAME
+                : com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DEFAULT_NAME;
+    }
+
+    /** True if the client's statements run on this session's own native backend connection. A session routed at connect
+     * time to a backend it may not leave never uses that connection; its transactions are tracked as in translated
+     * mode, on the routed backend. */
+    private boolean onNativeBackend() {
+        return nativeSession != null && route.permitsDefault();
     }
 
     @Override
@@ -189,6 +209,9 @@ public final class MySqlWireSessionHandler implements Runnable {
                 routingExecutor.endTransaction(false);
             } catch (SQLException ignoredOnSessionTeardown) {
 
+            }
+            if (nativeSession != null) {
+                nativeSession.close();
             }
             lease.close();
         }
@@ -528,7 +551,12 @@ public final class MySqlWireSessionHandler implements Runnable {
             try {
                 backend = native_ ? MySqlBackendConnections.open(options)
                         : separate ? PgConnections.open(options) : lease.acquire();
-                try (PreparedStatement ps = backend.prepareStatement(sql)) {
+                // Connector/J prepares on the client by default, and a client-side statement answers getMetaData() by
+                // executing the query -- a SELECT calling a function that writes would write at PREPARE. The server
+                // can describe a statement without running it.
+                try (PreparedStatement ps = native_
+                        ? backend.unwrap(com.mysql.cj.jdbc.JdbcConnection.class).serverPrepareStatement(sql)
+                        : backend.prepareStatement(sql)) {
                     ResultSetMetaData md = ps.getMetaData();
                     if (md != null) {
                         List<String> names = new ArrayList<>();
@@ -739,18 +767,24 @@ public final class MySqlWireSessionHandler implements Runnable {
      * every column is declared/encoded as VAR_STRING either way. */
     private void executeQuery(OutputStream out, MySqlPacket packets, String sql, List<Object> bindParams,
             boolean binaryResult) throws IOException {
-        if (!options.mywireNativeBackend()) {
-            try {
-                if (handleTransactionControl(sql)) {
-                    packets.writePayload(out, MySqlMessages.okPacket(0));
-                    return;
-                }
-            } catch (SQLException e) {
-                String state = sqlState(e);
-                packets.writePayload(out, MySqlMessages.errPacket(SqlStateErrorMapper.toMySqlError(state, e.getMessage()),
-                        state, e.getMessage() == null ? "backend error" : e.getMessage()));
+        try {
+            com.sayonora.warp.core.NativeBackendSession.Ran transaction =
+                    onNativeBackend() ? MySqlNativeTransactions.transactionStatement(sql) : null;
+            if (transaction != null) {
+                nativeSession.runAsWritten(sql, transaction);
+                packets.writePayload(out, MySqlMessages.okPacket(0));
                 return;
             }
+            if (!onNativeBackend() && handleTransactionControl(sql)) {
+                packets.writePayload(out, MySqlMessages.okPacket(0));
+                return;
+            }
+        } catch (SQLException e) {
+            String state = sqlState(e);
+            packets.writePayload(out, MySqlMessages.errPacket(SqlStateErrorMapper.toMySqlError(state, e.getMessage()),
+                    state, e.getMessage() == null ? "backend error" : e.getMessage()));
+            closeIfTransactionLost();
+            return;
         }
         java.util.regex.Matcher use = USE_DATABASE.matcher(sql);
         if (use.matches() && !options.mywireNativeBackend()) {
@@ -825,7 +859,7 @@ public final class MySqlWireSessionHandler implements Runnable {
                         statement = statement.withRouting(statement.workloadClass(),
                                 com.sayonora.warp.core.BackendRegistry.MYSQL_NATIVE_DUAL_PORT_NAME);
                     }
-                    result = pipeline.execute(statement);
+                    result = executeNative(statement, sql);
                 } else {
                     // The connection comes from this session's lease (bound to terminalExecutor): borrowed by
                     // the executor at the moment the statement really needs the backend, kept while the
@@ -886,6 +920,34 @@ public final class MySqlWireSessionHandler implements Runnable {
             String clientMessage = e.getMessage() == null ? "backend error"
                     : DialectErrorMessages.render(SourceDialect.MYSQL, state, e.getMessage());
             packets.writePayload(out, MySqlMessages.errPacket(nativeError, state, clientMessage));
+            closeIfTransactionLost();
+        }
+    }
+
+    private ExecutionResult executeNative(Statement statement, String sql) throws SQLException {
+        if (!onNativeBackend()) {
+            ensurePhysicalTransaction(sql);
+            return pipeline.execute(statement);
+        }
+        if (MySqlNativeTransactions.setsTransactionCharacteristics(sql)) {
+            nativeSession.keepForSession("SET TRANSACTION characteristics");
+        }
+        ExecutionResult result;
+        try {
+            result = pipeline.execute(statement);
+        } catch (SQLException | RuntimeException e) {
+            nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.FAILED, e);
+            throw e;
+        }
+        nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.STATEMENT);
+        return result;
+    }
+
+    /** The backend connection died with the client's transaction on it: carrying on would run the rest of that
+     * transaction in autocommit, so the client's connection goes too, as it would without a proxy. */
+    private void closeIfTransactionLost() throws IOException {
+        if (nativeSession != null && nativeSession.lost()) {
+            activeSocket.close();
         }
     }
 
