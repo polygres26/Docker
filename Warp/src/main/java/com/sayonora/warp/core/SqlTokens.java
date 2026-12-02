@@ -60,9 +60,18 @@ public final class SqlTokens {
             }
             char c = sql.charAt(i);
             char closing = closingQuote(dialect, c);
-            if (closing != 0) {
+            String dollarTag = dialect == SourceDialect.POSTGRES && c == '$' ? dollarTag(sql, i) : null;
+            if (dollarTag != null) {
+                int end = sql.indexOf(dollarTag, i + dollarTag.length());
+                if (end < 0) {
+                    return null;
+                }
+                tokens.add(new Token(Type.STRING, sql.substring(i + dollarTag.length(), end), '$'));
+                i = end + dollarTag.length();
+            } else if (closing != 0) {
                 StringBuilder value = new StringBuilder();
-                boolean backslashEscapes = dialect == SourceDialect.MYSQL && c != '`';
+                boolean backslashEscapes = (dialect == SourceDialect.MYSQL && c != '`')
+                        || (dialect == SourceDialect.POSTGRES && c == '\'' && isEscapeString(sql, i));
                 int j = i + 1;
                 while (true) {
                     if (j >= length) {
@@ -105,6 +114,22 @@ public final class SqlTokens {
             end--;
         }
         return tokens.subList(0, end);
+    }
+
+    /** The Postgres dollar-quote delimiter ({@code $$}, {@code $tag$}) starting at {@code at}, or null. */
+    private static String dollarTag(String sql, int at) {
+        int i = at + 1;
+        while (i < sql.length() && (Character.isLetter(sql.charAt(i)) || sql.charAt(i) == '_'
+                || (i > at + 1 && Character.isDigit(sql.charAt(i))))) {
+            i++;
+        }
+        return i < sql.length() && sql.charAt(i) == '$' ? sql.substring(at, i + 1) : null;
+    }
+
+    /** Whether the quote at {@code quote} belongs to a Postgres {@code E'...'} string, where a backslash escapes. */
+    private static boolean isEscapeString(String sql, int quote) {
+        return quote > 0 && (sql.charAt(quote - 1) == 'e' || sql.charAt(quote - 1) == 'E')
+                && (quote == 1 || !isWordChar(SourceDialect.POSTGRES, sql.charAt(quote - 2)));
     }
 
     private static boolean isWordChar(SourceDialect dialect, char c) {

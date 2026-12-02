@@ -10,6 +10,7 @@ import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
 import com.sayonora.warp.core.SqlTokens;
+import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -259,7 +260,24 @@ public final class MySqlWireSessionHandler implements Runnable {
         pendingBegin = false;
     }
 
+    /** Warp offers no multi-statements (the handshake does not declare CLIENT_MULTI_STATEMENTS), so a query string that
+     * holds transaction control together with other statements gets what MySQL answers then: a syntax error, with
+     * nothing run. */
+    private static void refuseTransactionBatch(String sql) throws SQLException {
+        if (TransactionStatements.isTransactionBatch(SourceDialect.MYSQL, sql)) {
+            throw parseError("You have an error in your SQL syntax: Warp does not run transaction control together with "
+                    + "other statements in one query; send each statement on its own. Nothing in this query was run.");
+        }
+    }
+
+    private static SQLException parseError(String message) {
+        return new SQLException(message, "42000", ER_PARSE_ERROR);
+    }
+
+    private static final int ER_PARSE_ERROR = 1064;
+
     private boolean handleTransactionControl(String sql) throws SQLException {
+        refuseTransactionBatch(sql);
         java.util.regex.Matcher autocommit = SET_AUTOCOMMIT.matcher(sql);
         if (autocommit.matches()) {
             boolean enable = switch (autocommit.group(1).toLowerCase(java.util.Locale.ROOT)) {
@@ -294,11 +312,15 @@ public final class MySqlWireSessionHandler implements Runnable {
         int clause = isWord(words, 1, "work") ? 2 : 1; // where COMMIT/ROLLBACK's own clauses start
         boolean chain = isWord(words, clause, "and") && isWord(words, clause + 1, "chain");
         switch (verb) {
-            case "begin" -> beginTransaction();
+            case "begin" -> {
+                requireOnlyOwnClauses(words);
+                beginTransaction();
+            }
             case "start" -> {
                 if (!isWord(words, 1, "transaction")) {
                     return false;
                 }
+                requireOnlyOwnClauses(words);
                 beginTransaction();
             }
             // Real gap found live: a real mysql-connector-j client sends a bare "COMMIT"/
@@ -316,6 +338,7 @@ public final class MySqlWireSessionHandler implements Runnable {
                 if (verb.equals("rollback") && isWord(words, clause, "to")) {
                     return false;
                 }
+                requireOnlyOwnClauses(words);
                 if (inTransaction) {
                     endTransaction(verb.equals("commit"));
                 }
@@ -332,6 +355,13 @@ public final class MySqlWireSessionHandler implements Runnable {
 
     private static boolean isWord(java.util.List<SqlTokens.Token> tokens, int index, String word) {
         return index < tokens.size() && tokens.get(index).is(word);
+    }
+
+    /** Anything after a BEGIN, COMMIT or ROLLBACK that is not one of its clauses would be dropped with it. */
+    private static void requireOnlyOwnClauses(java.util.List<SqlTokens.Token> words) throws SQLException {
+        if (!TransactionStatements.hasOnlyOwnClauses(SourceDialect.MYSQL, words)) {
+            throw parseError("You have an error in your SQL syntax near a transaction statement; nothing was run");
+        }
     }
 
     /**
@@ -564,6 +594,14 @@ public final class MySqlWireSessionHandler implements Runnable {
     }
 
     private void handlePrepare(OutputStream out, MySqlPacket packets, String sql) throws IOException {
+        if (!options.mywireNativeBackend()) {
+            try {
+                refuseTransactionBatch(sql);
+            } catch (SQLException e) {
+                packets.writePayload(out, MySqlMessages.errPacket(e.getErrorCode(), e.getSQLState(), e.getMessage()));
+                return;
+            }
+        }
         int paramCount = MySqlBinaryProtocol.countPlaceholders(sql);
         List<String> columnNames = List.of();
         // Warp answers SELECT warp_invalidate(...) itself; there is nothing to ask a backend.

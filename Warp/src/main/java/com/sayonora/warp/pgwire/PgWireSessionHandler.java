@@ -7,6 +7,7 @@ import com.sayonora.warp.core.RoutingBackendExecutor;
 import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlTokens;
+import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
 import com.sayonora.warp.core.UntranslatableQueryException;
@@ -266,7 +267,8 @@ public final class PgWireSessionHandler implements Runnable {
 
     /**
      * Runs {@code sql} if it is transaction control or a savepoint statement, which act on the session's transaction
-     * (its own connection and any routed backends) instead of going through the pipeline.
+     * (its own connection and any routed backends) instead of going through the pipeline. The caller has already
+     * refused a query string that holds such a statement together with anything else.
      *
      * @return the command tag to answer with, or null for any other statement
      */
@@ -288,6 +290,7 @@ public final class PgWireSessionHandler implements Runnable {
         boolean chain = isWord(words, clause, "and") && isWord(words, clause + 1, "chain");
         switch (verb) {
             case "begin", "start" -> {
+                requireOnlyOwnClauses(words);
                 beginClientTransaction();
                 return verb.equals("begin") ? "BEGIN" : "START TRANSACTION";
             }
@@ -295,6 +298,7 @@ public final class PgWireSessionHandler implements Runnable {
                 if (isWord(words, 1, "prepared")) {
                     return null; // finishes a prepared transaction: the backend's business
                 }
+                requireOnlyOwnClauses(words);
                 finishClientTransaction(true, chain);
                 return "COMMIT";
             }
@@ -303,6 +307,7 @@ public final class PgWireSessionHandler implements Runnable {
                 if (isWord(words, 1, "prepared") || isWord(words, clause, "to")) {
                     return null;
                 }
+                requireOnlyOwnClauses(words);
                 finishClientTransaction(false, chain);
                 return "ROLLBACK";
             }
@@ -320,6 +325,29 @@ public final class PgWireSessionHandler implements Runnable {
 
     private static boolean isWord(List<SqlTokens.Token> tokens, int index, String word) {
         return index < tokens.size() && tokens.get(index).is(word);
+    }
+
+    /** An error Warp raised before anything ran: an open transaction is as it was, and stays usable. */
+    private static final class NothingRunException extends SQLException {
+        NothingRunException(String message, String sqlState) {
+            super(message, sqlState);
+        }
+    }
+
+    /** Postgres itself runs several statements sent in one query string; Warp does not when one of them is transaction
+     * control, so it refuses the whole string before any of it has run. */
+    private static void refuseTransactionBatch(String sql) throws SQLException {
+        if (TransactionStatements.isTransactionBatch(SourceDialect.POSTGRES, sql)) {
+            throw new NothingRunException("Warp does not run transaction control together with other statements in "
+                    + "one query string; send each statement on its own. Nothing in this query was run.", "0A000");
+        }
+    }
+
+    /** Anything after a BEGIN, COMMIT or ROLLBACK that is not one of its clauses would be dropped with it. */
+    private static void requireOnlyOwnClauses(List<SqlTokens.Token> words) throws SQLException {
+        if (!TransactionStatements.hasOnlyOwnClauses(SourceDialect.POSTGRES, words)) {
+            throw new NothingRunException("syntax error in transaction statement; nothing was run", "42601");
+        }
     }
 
     private void beginClientTransaction() throws SQLException {
@@ -613,7 +641,9 @@ public final class PgWireSessionHandler implements Runnable {
             step.run();
         } catch (SQLException e) {
 
-            routingExecutor.markTransactionFailed();
+            if (!(e instanceof NothingRunException)) {
+                routingExecutor.markTransactionFailed();
+            }
             if (lastExtendedSql != null) {
                 recordFailure(lastExtendedSql, e);
             }
@@ -649,7 +679,7 @@ public final class PgWireSessionHandler implements Runnable {
         out.flush();
     }
 
-    private void handleParse(DataOutputStream out, byte[] body) throws IOException {
+    private void handleParse(DataOutputStream out, byte[] body) throws IOException, SQLException {
         PgBodyReader r = new PgBodyReader(body);
         String stmtName = r.readCString();
         String sql = r.readCString();
@@ -658,6 +688,8 @@ public final class PgWireSessionHandler implements Runnable {
         for (int i = 0; i < numParamTypes; i++) {
             paramTypeOids[i] = r.readInt32();
         }
+        lastExtendedSql = sql;
+        refuseTransactionBatch(sql);
         preparedStatements.put(stmtName, new PreparedStatementInfo(sql, paramTypeOids));
         PgMessages.writeParseComplete(out);
     }
@@ -822,6 +854,7 @@ public final class PgWireSessionHandler implements Runnable {
 
     private void executeSimpleQuery(DataOutputStream out, String sql) throws IOException {
         try {
+            refuseTransactionBatch(sql);
             String controlTag = handleTransactionControl(sql);
             if (controlTag != null) {
                 PgMessages.writeCommandComplete(out, controlTag);
@@ -846,9 +879,19 @@ public final class PgWireSessionHandler implements Runnable {
             out.flush();
         } catch (SQLException e) {
             
-            routingExecutor.markTransactionFailed();
+            boolean nothingRan = e instanceof NothingRunException;
+            if (!nothingRan) {
+                routingExecutor.markTransactionFailed();
+            }
             recordFailure(sql, e);
-            PgMessages.writeErrorAndReady(out, sqlState(e), e.getMessage() == null ? "backend error" : e.getMessage());
+            String message = e.getMessage() == null ? "backend error" : e.getMessage();
+            if (nothingRan) {
+                // saying the transaction is over would leave the client unaware of what it holds
+                PgMessages.writeErrorResponse(out, sqlState(e), message);
+                PgMessages.writeReadyForQuery(out, readyForQueryStatus());
+            } else {
+                PgMessages.writeErrorAndReady(out, sqlState(e), message);
+            }
             out.flush();
         }
     }
