@@ -214,6 +214,30 @@ Changes are pushed to every running Warp process instantly via the table's `NOTI
 trigger — matches the same hot-reload mechanism used by `warp_config`, `ClientAcl`, and
 `TrustedBackendHosts`.
 
+#### 3.3.1 PL/SQL blocks (orawire): firewall and access control
+
+orawire runs a PL/SQL block itself, outside the pipeline's backend, and sends it exactly as the client
+wrote it. It asks the SQL firewall and access control first, and runs only the blocks they can judge:
+
+| orawire mode | Runs | Everything else |
+|---|---|---|
+| Bridge, or dual-exec with Oracle | A block holding **one call of an unqualified procedure**, with a parenthesised argument list and one bind variable per parameter: `BEGIN proc(:1, :2); END;` (JDBC `{call proc(?, ?)}`). Comments are allowed. At most one parameter may be `OUT`, and not a `REF CURSOR` | Refused with `ORA-01031`: other anonymous blocks, `DECLARE`, labels, a second statement, package- or schema-qualified calls, function calls, quoted names, `q'...'` literals, conditional compilation |
+| Emulate (Postgres) | With `pg_oracle` installed, a block holding **one call of a supported built-in** (`dbms_output.put_line`, `dbms_random.value`, …) with bind variables as its arguments | Refused: PL/SQL needs a real Oracle backend |
+| Relay | Not inspected: raw byte relay (§8.1.1) | — |
+
+A comment or a label in front does not make a block an ordinary statement; it is held to the same rules.
+`BEGIN warp_invalidate(...); END;` is answered by Warp itself (§8.2.1).
+
+- **Firewall.** Rules apply to the block's text. To block a procedure, use `sql_pattern` (for example
+  `\bpurge_orders\b`): a call usually names no table, so a `table_pattern` rule only matches tables written
+  in the block (in a subquery argument, say). A refusal looks like that of any other statement, and
+  nothing is looked up or run on the backend for it.
+- **Access control.** A block cannot be rewritten, so where a row filter or a column mask would change the
+  statement it is refused with `ORA-01031` instead; whatever access control would reject is rejected too.
+- **What neither can see:** what a procedure does inside the database, as with `CALL` on any protocol.
+  Control that with the database's own `EXECUTE` grants and row-level security.
+- QoS admission control, workload capture, statement statistics and routing do not apply to PL/SQL calls.
+
 ### 3.4 Authentication
 
 ```mermaid
@@ -2761,8 +2785,8 @@ are identical — see the note after the table) so it gets a single row.
 |---|---|---|---|---|---|---|---|---|
 | pgwire | Emulate (only mode) | Yes | Yes — many-to-few, `WARP_POOL_MAX_SIZE` | N/A — no dialect gap to bridge (Postgres→Postgres) | N/A | N/A | Warp `CredentialStore` (`WARP_AUTH_USER`/`_PASSWORD`) | 0.44ms |
 | orawire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real Oracle's own session, untouched by Warp) | Client's real O5LOGON credentials, verified by real Oracle | 0.36ms |
-| orawire | Bridge | Yes | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
-| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
+| orawire | Bridge | Yes (PL/SQL: single calls only, firewall and access control but no QoS, §3.3.1) | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
+| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) when the block is exactly that one call, subject to the firewall and access control (§3.3.1) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
 | mywire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real MySQL's own session, untouched by Warp) | Client's real MySQL credentials, verified by real MySQL | 0.31ms |
 | mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | None — session variables and temp tables are **not** reset (disclosed gap, same shape as orawire's pre-package-variable-fix state) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
 | mywire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — MySQL SQL → Postgres | Yes — `pg_mysql`: `LAST_INSERT_ID()`/`GROUP_CONCAT()`/`DATE_FORMAT()` and friends work via unqualified-name resolution when present; `SHOW COLUMNS`/`DESCRIBE`/`SHOW INDEX`/`SHOW VARIABLES`/`SHOW CREATE TABLE` refuse cleanly when absent (no plain-Postgres equivalent exists, §8.1.4) | N/A | Warp `CredentialStore` | 0.50ms |
@@ -2932,7 +2956,8 @@ WARP_CACHE_PROCEDURE_TABLES="close_month=invoices,ledger; billing.recalc=order_t
 
 - Applies to `CALL`/`EXEC`, to a block made only of listed calls (`BEGIN a; b(:1); END;`), and to a
   listed function appearing as `name(...)` anywhere in another statement. A block or batch containing
-  anything else still invalidates everything.
+  anything else still invalidates everything. (orawire itself runs only a PL/SQL block that holds a
+  single call, §3.3.1.)
 - A name without a schema matches in any schema; the more specific entry wins.
 - A function written without parentheses (Oracle allows `SELECT my_fn FROM dual`) is not recognised; use
   the comment hint for that statement.

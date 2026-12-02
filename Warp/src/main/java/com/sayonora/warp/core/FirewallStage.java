@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class FirewallStage implements PipelineStage {
+public final class FirewallStage implements ExternalCallPolicy {
 
     private static final Logger log = LoggerFactory.getLogger(FirewallStage.class);
 
@@ -92,6 +92,12 @@ public final class FirewallStage implements PipelineStage {
 
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
+        checkExternal(statement);
+        return next.proceed(statement);
+    }
+
+    @Override
+    public void checkExternal(Statement statement) throws SQLException {
         String sql = statement.sqlText();
         if (STACKED_QUERY.matcher(sql).find()) {
             log.warn("firewall: rejecting statement -- stacked-query pattern detected");
@@ -114,6 +120,5 @@ public final class FirewallStage implements PipelineStage {
                 break;
             }
         }
-        return next.proceed(statement);
     }
 }

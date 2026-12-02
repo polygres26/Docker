@@ -40,6 +40,7 @@ public final class StatementPipeline {
     private final Tracer tracer;
     private final SessionCacheContext sessionCache;
     private final List<PipelineStage> externalCallStages;
+    private final List<ExternalCallPolicy> externalCallPolicies;
 
     public StatementPipeline(List<PipelineStage> stages, BackendExecutor terminal) {
         this(stages, terminal, liveTracer());
@@ -57,6 +58,8 @@ public final class StatementPipeline {
             routing.attachSessionCache(sessionCache);
         }
         this.externalCallStages = stages.stream().filter(s -> s instanceof ExternalCallAware).toList();
+        this.externalCallPolicies = stages.stream()
+                .filter(ExternalCallPolicy.class::isInstance).map(ExternalCallPolicy.class::cast).toList();
         this.chain = tracer != null
                 ? buildTracedChain(List.copyOf(stages), 0, terminal, tracer)
                 : buildChain(List.copyOf(stages), 0, terminal);
@@ -101,11 +104,24 @@ public final class StatementPipeline {
     }
 
     /**
-     * Runs {@code call} -- a statement that cannot go through the pipeline's own backend -- past the
-     * stages that still have to know about it ({@link ExternalCallAware}: the result cache, which must
-     * invalidate what a procedure may have written). Routing, translation and the other stages do not apply.
+     * Asks every {@link ExternalCallPolicy} stage (SQL firewall, access control) whether a statement a front
+     * end is about to run itself may run. {@link #executeExternally} does this too; call it on its own to
+     * refuse a statement before preparing anything for it on a backend.
+     */
+    public void checkExternally(Statement statement) throws SQLException {
+        for (ExternalCallPolicy policy : externalCallPolicies) {
+            policy.checkExternal(statement);
+        }
+    }
+
+    /**
+     * Runs {@code call} -- a statement that cannot go through the pipeline's own backend -- once {@link
+     * #checkExternally} allows it, past the stages that still have to know about it ({@link ExternalCallAware}:
+     * the result cache, which must invalidate what a procedure may have written). Routing, translation and
+     * the other stages do not apply.
      */
     public void executeExternally(Statement statement, ExternalCall call) throws SQLException {
+        checkExternally(statement);
         if (statement.sessionCache() == null) {
             statement = statement.withSessionCache(sessionCache);
         }
