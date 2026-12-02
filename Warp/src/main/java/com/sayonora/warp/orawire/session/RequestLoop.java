@@ -4,23 +4,26 @@ import com.sayonora.warp.cluster.CacheCommands;
 import com.sayonora.warp.config.FailedStatementLog;
 import com.sayonora.warp.core.ColumnInfo;
 import com.sayonora.warp.core.DialectErrorMessages;
+import com.sayonora.warp.core.ErrorCatalog;
 import com.sayonora.warp.core.ExecutionResult;
 import com.sayonora.warp.core.JdbcBackendExecutor;
 import com.sayonora.warp.core.PgOracleSupport;
 import com.sayonora.warp.core.PipelineStage;
+import com.sayonora.warp.core.PolicyDecisionLog;
 import com.sayonora.warp.core.SavepointCommand;
 import com.sayonora.warp.core.SavepointStack;
 import com.sayonora.warp.core.ShimBuiltinCatalog;
 import com.sayonora.warp.core.SourceDialect;
 import com.sayonora.warp.core.SqlStateErrorMapper;
 import com.sayonora.warp.core.SqlTokens;
-import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.Statement;
 import com.sayonora.warp.core.StatementPipeline;
+import com.sayonora.warp.core.TransactionStatements;
 import com.sayonora.warp.core.UntranslatableQueryException;
 import com.sayonora.warp.orawire.translator.BindVariableRewriter;
 import com.sayonora.warp.xa.XaTransaction;
 import com.sayonora.warp.orawire.translator.DualTableRewriter;
+import com.sayonora.warp.orawire.translator.PlSqlBlocks;
 import com.sayonora.warp.orawire.ttc.BindParam;
 import com.sayonora.warp.orawire.ttc.ColumnMetadata;
 import com.sayonora.warp.orawire.ttc.ExecuteRequest;
@@ -80,21 +83,24 @@ public final class RequestLoop {
     // work without it, so this stays opt-in per-session rather than unconditional.
     private boolean usedNativeOciExecuteFallback;
 
-    // Real, native-OCI non-dblink login confirmed at login time (negotiated TNS protocol version
-    // >= 320 -- see ConnectHandshake's own comment on the real, captured version split: a
-    // legacy-protocol client negotiates 319 and never sets this, real native-OCI non-dblink negotiates
-    // 320 and always does). Deliberately kept SEPARATE from usedNativeOciExecuteFallback, which controls the
-    // Execute/Fetch REQUEST/RESPONSE wire shape and is only proven correct for the real
-    // distributed-database-link client that shape was originally reverse-engineered against --
-    // using it for a plain real non-dblink session's own simple queries was tried and found to
-    // desync the Execute response's own tail/checksum-shaped fields (an area this codebase's own
-    // comments already flag as needing a proper TNS dissector to get fully right, not more
-    // guess-and-check byte patching). This narrower flag is used ONLY where it's been separately
-    // confirmed correct: the FUNC_COMMIT/FUNC_LOGOFF ack shape a real non-dblink session's bundled
-    // close-cursors/set-end-to-end-attr/commit-or-logoff piggyback actually needs (see those
-    // branches below) -- real Oracle sends the same compact/piggyback-shaped ack there regardless
-    // of whether this SAME session's Execute traffic happens to need the native-OCI fallback.
-    private boolean nativeOciAckShape;
+    // A native-OCI login (SQL*Plus, or a real Oracle server over a database link), known from the connect
+    // packet on: negotiated TNS protocol version >= 320 -- see ConnectHandshake's own comment on the real,
+    // captured version split: thin and legacy-protocol clients ask for 319 or lower, native OCI for 320.
+    //
+    // It decides who may be read by guesswork. Native OCI requests do not follow the layouts the readers
+    // here know, so for those sessions Warp searches the bytes for SQL (readExecuteRequest) and for the next
+    // message (skipPiggyback). Both searches run through data the application supplied, so no other client
+    // may reach them: a request Warp cannot read is refused instead (UnreadableRequestException).
+    //
+    // Deliberately kept SEPARATE from usedNativeOciExecuteFallback, which controls the Execute/Fetch
+    // REQUEST/RESPONSE wire shape and is only proven correct for the real distributed-database-link client
+    // that shape was originally reverse-engineered against -- using it for a plain real non-dblink session's
+    // own simple queries was tried and found to desync the Execute response's own tail/checksum-shaped
+    // fields. This flag also picks the FUNC_COMMIT/FUNC_LOGOFF ack shape a real non-dblink session's bundled
+    // close-cursors/set-end-to-end-attr/commit-or-logoff piggyback needs (see those branches below) -- real
+    // Oracle sends that compact/piggyback-shaped ack there regardless of whether the same session's Execute
+    // traffic happens to need the native-OCI fallback.
+    private final boolean nativeOciLogin;
 
     // Counts native-OCI-fallback Execute calls in this session. This client sends TWO Executes for
     // one query (see the piggyback/chained-FUNCTION comments elsewhere in this class): a first,
@@ -253,9 +259,9 @@ public final class RequestLoop {
         // An Oracle session never autocommits on its own: a write stays uncommitted until the client sends
         // COMMIT. Tell the result cache, so it holds the write's invalidation back until then.
         this.reusablePipeline.sessionCache().setImplicitTransactions(true);
-        // See nativeOciAckShape's own javadoc: known correct at login time (unlike
+        // See nativeOciLogin's own comment: known at login time (unlike
         // usedNativeOciExecuteFallback, which stays reactive-only -- see its own javadoc history).
-        this.nativeOciAckShape = reader.isAnoEligible();
+        this.nativeOciLogin = reader.isAnoEligible();
     }
 
     /** How many cursors this session is keeping a statement for. */
@@ -301,7 +307,13 @@ public final class RequestLoop {
         int messageType = r.readUint8();
         while (messageType == TtcConstants.MSG_TYPE_PIGGYBACK) {
 
-            skipPiggyback(r);
+            try {
+                skipPiggyback(r);
+            } catch (UnreadableRequestException e) {
+                TtcWriter refusal = new TtcWriter();
+                refuseAndEndSession(e, refusal, 0);
+                return true;
+            }
             // A real distributed-database-link connection's native OCI client sends a piggyback as
             // the ENTIRE contents of its own TNS packet, with no FUNCTION call chained after it in
             // the same packet (confirmed live via a real capture against a real Oracle 23c
@@ -370,7 +382,7 @@ public final class RequestLoop {
                 handleReexecute(r, w, callNumber, functionCode == TtcConstants.FUNC_REEXECUTE_AND_FETCH);
             } else if (functionCode == TtcConstants.FUNC_LOGOFF) {
                 handleLogoff();
-                if (usedNativeOciExecuteFallback || nativeOciAckShape) {
+                if (usedNativeOciExecuteFallback || nativeOciLogin) {
                     // Real bytes, captured live from a real Oracle-to-Oracle self-loop's own
                     // response to this same client's LOGOFF: a STATUS message (tag 9), not the
                     // ERROR-tagged (tag 4) writeSuccessEnd this codebase's other clients get --
@@ -383,7 +395,7 @@ public final class RequestLoop {
                 logoff = true;
             } else if (functionCode == TtcConstants.FUNC_COMMIT) {
                 commitAll();
-                if ((usedNativeOciExecuteFallback || nativeOciAckShape) && !nativeOciDblinkClient) {
+                if ((usedNativeOciExecuteFallback || nativeOciLogin) && !nativeOciDblinkClient) {
                     // See NATIVE_OCI_COMMIT_PIGGYBACK_RESPONSE's own javadoc for the real shape
                     // here (a PIGGYBACK-tagged response, not a STATUS ack) and how the earlier,
                     // wrong assumption in this comment was found and corrected live. A dblink
@@ -500,6 +512,9 @@ public final class RequestLoop {
             } else {
                 throw new UnsupportedOperationException("unsupported TTC function code: " + functionCode);
             }
+        } catch (UnreadableRequestException e) {
+            refuseAndEndSession(e, w, callNumber);
+            return true;
         } catch (UntranslatableQueryException e) {
             log.warn("statement could not be translated: {}", e.getMessage());
             failedStatementLog.record(SourceDialect.ORACLE, lastSqlText,
@@ -549,78 +564,134 @@ public final class RequestLoop {
     }
 
     /**
-     * A real distributed-database-link connection's native OCI client sends Execute requests that
-     * are NOT field-compatible with {@link ExecuteRequestReader#read}'s layout (tuned against
-     * every legacy (non-native-OCI) client, confirmed live to keep working correctly against a real Oracle 23c
-     * instance -- this fallback only ever triggers on a request shape none of those clients send).
-     * On the {@link ArrayIndexOutOfBoundsException} that shape causes, retry with
-     * {@link ExecuteRequestReader#readByScanningForSql}, a content-scanning reader built
-     * specifically for a dblink-forwarded query's shape, against the packet's own raw bytes (not
-     * {@code r}, whose position is already past recovery after a mid-parse failure).
+     * A request from a client other than a native OCI one that Warp cannot read. It is refused with an Oracle
+     * error and ends the session: such a request may go on into further network packets (a large bind value or
+     * statement does), and those would be read as new requests -- with the bind value's own bytes in them.
+     */
+    private static final class UnreadableRequestException extends RuntimeException {
+
+        private UnreadableRequestException(String message, Throwable cause) {
+            super(message, cause);
+        }
+
+        static UnreadableRequestException unreadable(RuntimeException cause) {
+            // Only the readers' own refusals say something a user can act on; anything else is a parse running
+            // off the end or into the wrong bytes.
+            String reason = cause instanceof UnsupportedOperationException && cause.getMessage() != null
+                    ? cause.getMessage()
+                    : "its layout is not one Warp can read; a bind value or SQL text too large for one network packet"
+                            + " is one cause";
+            return new UnreadableRequestException(ErrorCatalog.format("ERR_ORAWIRE_UNREADABLE_REQUEST", reason), cause);
+        }
+
+        static UnreadableRequestException unknownCursor(long cursorId) {
+            return new UnreadableRequestException(
+                    ErrorCatalog.format("ERR_ORAWIRE_UNKNOWN_CURSOR", Long.toString(cursorId)), null);
+        }
+    }
+
+    // "Your session has been killed": a code drivers take to mean the connection is finished with. ojdbc marks
+    // it closed, so a pool discards it and close() does not try to log off. After ORA-03115, say, the driver
+    // would go on using a connection Warp has closed.
+    private static final int ERR_SESSION_KILLED = 28;
+
+    /** Answers a request that cannot be read with {@code refusal}'s error; the caller then closes the session. */
+    private void refuseAndEndSession(UnreadableRequestException refusal, TtcWriter w, int callNumber)
+            throws IOException {
+        log.warn("refusing a request and closing the session: {}", refusal.getMessage(), refusal.getCause());
+        rollbackAfterStatementError();
+        ResponseWriter.writeErrorEnd(w, ERR_SESSION_KILLED, refusal.getMessage(), 0, callNumber);
+        // Before replying: closing with part of the request unread resets the connection, and a client still
+        // writing it would see that instead of the error.
+        reader.discardPendingInput();
+        sendData(w.toByteArray());
+    }
+
+    /**
+     * Reads an Execute request with {@link ExecuteRequestReader#read}. A request that reader cannot make sense of
+     * -- it fails, or finds neither SQL text nor a cursor this session knows -- is refused ({@link
+     * UnreadableRequestException}), except from a native-OCI login.
+     *
+     * <p>A real distributed-database-link connection's native OCI client, and SQL*Plus, send Execute requests
+     * that are NOT field-compatible with that reader's layout (tuned against every legacy (non-native-OCI)
+     * client, confirmed live to keep working correctly against a real Oracle 23c instance). For those sessions
+     * only, retry with {@link ExecuteRequestReader#readByScanningForSql}, a content-scanning reader built
+     * specifically for that shape, against the packet's own raw bytes (not {@code r}, whose position is already
+     * past recovery after a mid-parse failure). It must never see another client's request: what it runs is
+     * whatever looks like SQL in the bytes, bind values included.
      */
     private ExecuteRequest readExecuteRequest(TtcReader r, TnsPacket packet) {
+        ExecuteRequest parsed;
         try {
-            ExecuteRequest parsed = ExecuteRequestReader.read(r, cid -> {
+            parsed = ExecuteRequestReader.read(r, cid -> {
                 StatementSignature cached = statementSignatures.get((int) cid);
                 return cached == null ? null : cached.bindTypes();
             });
-            // Real bug, found live against a real dblink client's Execute for a query shaped
-            // differently from the "SELECT *" one this fallback was originally found and fixed
-            // against ("SELECT id, amount FROM t@link" instead): this client's field layout
-            // mismatch doesn't always throw ArrayIndexOutOfBoundsException the way the "SELECT *"
-            // shape did -- for this shape, the structured reader ran to completion without any
-            // exception at all, just silently landing on sqlPointer=0 ("not a fresh parse, no SQL
-            // text follows" -- exactly the misreading readByScanningForSql's own javadoc already
-            // warned this client triggers) with cursorId also 0. sqlText==null and cursorId==0
-            // together are never legitimate for a real Execute: a genuine re-execute of a cached
-            // statement (sqlText==null) always carries the real cursor id of the statement it's
-            // reusing, never 0. Confirmed live: without this check, that combination reached
-            // handleExecute's dual-table rewriting unguarded and threw a NullPointerException
-            // trying to regex-match null SQL text. Retry via the same raw-scanning fallback used
-            // for the exception case, against this same packet's own raw bytes (not `r`, whose
-            // position reflects the structured reader's own, differently-wrong parse this time).
-            // Real bug, found live once the error-continuation fix above started letting a real
-            // non-dblink native-OCI session actually proceed to its NEXT statement after a genuine
-            // backend error: this same structured reader can ALSO misparse a fresh Execute (this
-            // client's own next statement, e.g. a CREATE TABLE, carrying real SQL text) into
-            // sqlText==null with a garbage NONZERO cursorId (confirmed live: -16777216 == 0xFF000000,
-            // clearly not a real cursor id -- some byte read landing at the wrong shift position for
-            // this client's shape) -- the original `cursorId == 0` check above only caught the
-            // all-zero misparse shape, not this one. A genuine re-execute of a cached statement
-            // always has a cursorId this session itself actually issued and cached a signature for
-            // (see statementSignatures); a nonzero cursorId with NO cached signature is exactly as
-            // illegitimate as sqlText==null && cursorId==0 was, so it gets the same raw-scanning
-            // fallback instead of reaching handleExecute's cursor-reuse path unguarded (which used
-            // to throw IllegalStateException and permanently stall the client on every subsequent
-            // statement in the same script).
-            // A cursor the client has closed is not such a misparse: runExecute refuses it.
-            if (parsed.sqlText == null && (parsed.cursorId == 0
-                    || (statementSignatures.get(parsed.cursorId) == null
-                            && !statementSignatures.isClosed(parsed.cursorId)))) {
-                log.info("Execute request parsed without error but produced no SQL text and no usable "
-                        + "cursor id to reuse (real dblink native-OCI client, different query shape?) "
-                        + "-- falling back to scanning its raw bytes for a SQL statement");
-                usedNativeOciExecuteFallback = true;
-                return ExecuteRequestReader.readByScanningForSql(packet.payload());
+        } catch (RuntimeException e) {
+            if (!nativeOciLogin) {
+                throw UnreadableRequestException.unreadable(e);
             }
-            return parsed;
-        } catch (ArrayIndexOutOfBoundsException | UnsupportedOperationException e) {
             // UnsupportedOperationException: real bug, found live -- the SAME real dblink client
             // sending the SAME query ("SELECT *") doesn't always hit the field layout mismatch the
             // same way run to run. Sometimes it's ArrayIndexOutOfBoundsException (this method's
             // original case), sometimes silently-wrong-but-no-exception (the sqlText==null check
-            // above), and sometimes the structured reader's own explicit
-            // "column defines not supported in narrow slice" guard trips instead (definesPointer
-            // read as nonzero from what's actually still this same misaligned field layout, not a
-            // real client-sent DEFINE). All three are the identical underlying problem -- this
-            // client's Execute request just isn't shaped the way ExecuteRequestReader#read expects
-            // -- so all three fall back to the same raw-scanning reader.
-            log.info("Execute request didn't match the known field layout (real dblink native-OCI "
-                    + "client?) -- falling back to scanning its raw bytes for a SQL statement: {}",
-                    e.toString());
+            // below), and sometimes the structured reader's own explicit "column defines are not
+            // supported" guard trips instead (definesPointer read as nonzero from what's actually
+            // still this same misaligned field layout, not a real client-sent DEFINE). All three are
+            // the identical underlying problem -- this client's Execute request just isn't shaped the
+            // way ExecuteRequestReader#read expects -- so all three fall back to the same
+            // raw-scanning reader.
+            if (!(e instanceof ArrayIndexOutOfBoundsException || e instanceof UnsupportedOperationException)) {
+                throw e;
+            }
+            log.info("Execute request didn't match the known field layout (native-OCI client) -- falling "
+                    + "back to scanning its raw bytes for a SQL statement: {}", e.toString());
             usedNativeOciExecuteFallback = true;
             return ExecuteRequestReader.readByScanningForSql(packet.payload());
         }
+        // Real bug, found live against a real dblink client's Execute for a query shaped
+        // differently from the "SELECT *" one this fallback was originally found and fixed
+        // against ("SELECT id, amount FROM t@link" instead): this client's field layout
+        // mismatch doesn't always throw ArrayIndexOutOfBoundsException the way the "SELECT *"
+        // shape did -- for this shape, the structured reader ran to completion without any
+        // exception at all, just silently landing on sqlPointer=0 ("not a fresh parse, no SQL
+        // text follows" -- exactly the misreading readByScanningForSql's own javadoc already
+        // warned this client triggers) with cursorId also 0. sqlText==null and cursorId==0
+        // together are never legitimate for a real Execute: a genuine re-execute of a cached
+        // statement (sqlText==null) always carries the real cursor id of the statement it's
+        // reusing, never 0. Confirmed live: without this check, that combination reached
+        // handleExecute's dual-table rewriting unguarded and threw a NullPointerException
+        // trying to regex-match null SQL text. Retry via the same raw-scanning fallback used
+        // for the exception case, against this same packet's own raw bytes (not `r`, whose
+        // position reflects the structured reader's own, differently-wrong parse this time).
+        // Real bug, found live once the error-continuation fix above started letting a real
+        // non-dblink native-OCI session actually proceed to its NEXT statement after a genuine
+        // backend error: this same structured reader can ALSO misparse a fresh Execute (this
+        // client's own next statement, e.g. a CREATE TABLE, carrying real SQL text) into
+        // sqlText==null with a garbage NONZERO cursorId (confirmed live: -16777216 == 0xFF000000,
+        // clearly not a real cursor id -- some byte read landing at the wrong shift position for
+        // this client's shape) -- the original `cursorId == 0` check above only caught the
+        // all-zero misparse shape, not this one. A genuine re-execute of a cached statement
+        // always has a cursorId this session itself actually issued and cached a signature for
+        // (see statementSignatures); a nonzero cursorId with NO cached signature is exactly as
+        // illegitimate as sqlText==null && cursorId==0 was, so it gets the same raw-scanning
+        // fallback instead of reaching handleExecute's cursor-reuse path unguarded (which used
+        // to throw IllegalStateException and permanently stall the client on every subsequent
+        // statement in the same script).
+        // A cursor the client has closed is not such a misparse: runExecute refuses it.
+        if (parsed.sqlText == null && (parsed.cursorId == 0
+                || (statementSignatures.get(parsed.cursorId) == null
+                        && !statementSignatures.isClosed(parsed.cursorId)))) {
+            if (!nativeOciLogin) {
+                throw UnreadableRequestException.unknownCursor(parsed.cursorId);
+            }
+            log.info("Execute request parsed without error but produced no SQL text and no usable "
+                    + "cursor id to reuse (native-OCI client, different query shape?) "
+                    + "-- falling back to scanning its raw bytes for a SQL statement");
+            usedNativeOciExecuteFallback = true;
+            return ExecuteRequestReader.readByScanningForSql(packet.payload());
+        }
+        return parsed;
     }
 
     /**
@@ -1126,7 +1197,8 @@ public final class RequestLoop {
                     }
                 }
             }
-            int boundary = closeCursorsBoundary(rest);
+            // Only a native-OCI login's piggyback may be searched; anyone else's is read exactly or refused.
+            int boundary = nativeOciLogin ? closeCursorsBoundary(rest) : exactCloseCursorsEnd(rest);
             if (boundary >= 0) {
                 r.skip(-(rest.length - boundary));
             } else {
@@ -1147,8 +1219,11 @@ public final class RequestLoop {
             r.readUint8();
             r.skip((int) featureBytesLength);
         } else if (piggybackFunctionCode == TtcConstants.FUNC_SET_END_TO_END_ATTR) {
+            // Read exactly where the body is of the shape known here. The search behind endToEndAttributesBoundary
+            // reads the attribute values, which are the application's own strings, often an end user's name: only a
+            // native-OCI login's piggyback is searched. Anyone else's is read exactly or refused.
             byte[] rest = r.readRemaining();
-            int boundary = endToEndAttributesBoundary(rest);
+            int boundary = nativeOciLogin ? endToEndAttributesBoundary(rest) : endToEndAttributesEnd(rest);
             if (boundary >= 0) {
                 r.skip(-(rest.length - boundary));
             }
@@ -1277,6 +1352,31 @@ public final class RequestLoop {
             // not the plain shape
         }
         return null;
+    }
+
+    /**
+     * Where the message that follows a close-cursors piggyback starts in {@code rest}, going by the piggyback's
+     * own layout (pointer, count, cursor ids) and nothing else: what any client but a native OCI one gets, since
+     * the search {@link #closeCursorsBoundary} falls back to would run on into the following request's data.
+     */
+    private static int exactCloseCursorsEnd(byte[] rest) {
+        CloseCursors plain = readCloseCursors(rest);
+        return readExactly(plain == null ? -1 : plain.end(), "a close-cursors list of an unknown layout");
+    }
+
+    /**
+     * The same for a set-end-to-end-attributes piggyback (client identifier, module, action and the like), without
+     * the search {@link #endToEndAttributesBoundary} falls back to.
+     */
+    static int endToEndAttributesEnd(byte[] rest) {
+        return readExactly(PiggybackBody.endToEndAttributesEnd(rest), "end-to-end attributes of an unknown layout");
+    }
+
+    private static int readExactly(int end, String otherwise) {
+        if (end < 0) {
+            throw UnreadableRequestException.unreadable(new UnsupportedOperationException(otherwise));
+        }
+        return end;
     }
 
     // Function code of the "client banner request" piggyback -- see skipPiggyback's javadoc for
@@ -1569,13 +1669,13 @@ public final class RequestLoop {
         // warp_invalidate, in whatever form (a PL/SQL block included), is answered by the pipeline.
         boolean cacheCommand = CacheCommands.isInvalidateCall(request.sqlText, SourceDialect.ORACLE);
 
-        if (!cacheCommand && isPlSqlBlock(request.sqlText)
+        if (!cacheCommand && PlSqlBlocks.isBlock(request.sqlText)
                 && oracleConnection == null
                 && tryHandleShimBuiltinCall(request, w, callNumber)) {
             return;
         }
 
-        if (!cacheCommand && isPlSqlBlock(request.sqlText)) {
+        if (!cacheCommand && PlSqlBlocks.isBlock(request.sqlText)) {
             handlePlSqlExecute(request, w, callNumber);
             return;
         }
@@ -1954,22 +2054,6 @@ public final class RequestLoop {
         return copy;
     }
 
-    /** True for a PL/SQL anonymous block -- {@code BEGIN ... END;} or {@code DECLARE ... END;} --
-     * confirmed live via byte capture that a real JDBC {@code CallableStatement} call (e.g.
-     * {@code {call proc(?, ?, ?)}}) arrives at orawire as ordinary SQL TEXT shaped exactly this
-     * way ({@code "BEGIN proc(:1, :2, :3); END;"}), through the SAME {@code FUNC_EXECUTE} path a
-     * plain statement uses -- no separate wire-level "this is PL/SQL" signal is needed to detect
-     * it, just this text-shape check, same discipline {@code DialectTranslationStage} already uses
-     * to recognize other SQL shapes. */
-    private static boolean isPlSqlBlock(String sqlText) {
-        if (sqlText == null) {
-            return false;
-        }
-        String trimmed = sqlText.stripLeading();
-        return trimmed.regionMatches(true, 0, "BEGIN", 0, 5)
-                || trimmed.regionMatches(true, 0, "DECLARE", 0, 7);
-    }
-
     /**
      * Executes a PL/SQL anonymous block against the real Oracle backend via {@link
      * CallableStatement}, decoding OUT/IN OUT bind directions from Oracle's own data dictionary
@@ -1982,9 +2066,10 @@ public final class RequestLoop {
      *   <li>Requires a real Oracle backend ({@link #oracleConnection} configured, i.e. dual-exec
      *       with Oracle as an authority) -- PL/SQL cannot be translated to run against Postgres,
      *       so this is refused with a clear error rather than silently mistranslated.
-     *   <li>Only a single procedure/function CALL block is supported ({@code
-     *       OracleProcedureCatalog#extractProcedureName}'s own scope) -- a genuine multi-statement
-     *       anonymous block with real PL/SQL logic is refused, not attempted.
+     *   <li>Only a block that is a single call of an unqualified procedure is run ({@link
+     *       PlSqlBlocks#singleCall}). Anything else is refused with ORA-01031: the block goes to Oracle
+     *       as sent, so only a block that holds nothing but that call can be judged by the SQL firewall
+     *       and access control, which see it first ({@code StatementPipeline#checkExternally}).
      *   <li><b>REF CURSOR OUT parameters are refused with a clear error, not attempted:</b> a real
      *       capture shows the cursor's column metadata and already-fetched rows embedded inline in
      *       this same response, interleaved with any scalar OUT values -- a hybrid shape this
@@ -2018,8 +2103,11 @@ public final class RequestLoop {
      * a Shim-less Emulate install keeps today's existing, unchanged clean refusal), and only
      * IN-only calls (no known Shim builtin here has a real OUT parameter yet -- see the catalog's
      * own javadoc). Returns {@code false} (without writing any response) for every case outside
-     * this narrow scope, so the caller falls through to {@code handlePlSqlExecute}'s existing,
-     * unchanged behavior. */
+     * this narrow scope, so the caller falls through to {@code handlePlSqlExecute}'s refusal.
+     *
+     * <p>The block has to be that one call and nothing else, with bind variables for arguments (what is
+     * rewritten is the call alone, so anything more would be silently dropped), and the SQL firewall and
+     * access control must allow it as sent. */
     private boolean tryHandleShimBuiltinCall(ExecuteRequest request, TtcWriter w, int callNumber) throws SQLException {
         PlSqlSingleCall call = PlSqlSingleCall.parse(request.sqlText);
         if (call == null) {
@@ -2035,6 +2123,7 @@ public final class RequestLoop {
         if (request.bindParams.size() != expectedBindCount) {
             return false;
         }
+        reusablePipeline.checkExternally(plSqlStatement(request));
         Connection pg = pgConnection.get();
         if (!PgOracleSupport.isAvailable(pg)) {
             return false;
@@ -2082,13 +2171,16 @@ public final class RequestLoop {
                     "orawire: PL/SQL execution requires a real Oracle backend (dual-exec with "
                             + "Oracle configured) -- it cannot be translated to run against Postgres");
         }
-        String procName = OracleProcedureCatalog.extractProcedureName(request.sqlText);
-        if (procName == null) {
-            throw new UnsupportedOperationException(
-                    "orawire: only a single procedure/function call PL/SQL block is supported "
-                            + "(\"BEGIN proc(:1, :2, ...); END;\"), not a general anonymous block: "
-                            + request.sqlText);
+        PlSqlBlocks.Call call = PlSqlBlocks.singleCall(request.sqlText);
+        if (call == null || call.returnBind() || call.quoted() || call.name().size() != 1 || !call.parenthesized()) {
+            PolicyDecisionLog.get().record("PL/SQL", accessContext.userId(), request.sqlText, "Block",
+                    "Not a single procedure call");
+            throw new SQLException(ErrorCatalog.format("ERR_PLSQL_NOT_A_SINGLE_CALL"), "42501", 1031);
         }
+        String procName = call.name().get(0);
+        Statement statement = plSqlStatement(request);
+        // Before anything is looked up or prepared on the backend for it.
+        reusablePipeline.checkExternally(statement);
 
         Connection oracle = oracleConnection.get();
         List<OracleProcedureCatalog.ArgumentInfo> args = procedureCatalog.resolve(oracle, procName);
@@ -2146,9 +2238,7 @@ public final class RequestLoop {
             // Run here, outside the pipeline's backend, but still shown to the result cache: the procedure
             // may have changed tables it holds.
             reusablePipeline.sessionCache().setKeyScope("oracle");
-            List<Object> inValues = bindParams.stream().map(b -> b.value).toList();
-            reusablePipeline.executeExternally(
-                    Statement.of(SourceDialect.ORACLE, request.sqlText, inValues, accessContext), cs::execute);
+            reusablePipeline.executeExternally(statement, cs::execute);
 
             Object outValue = outArg != null ? cs.getObject(outPosition) : null;
 
@@ -2192,6 +2282,12 @@ public final class RequestLoop {
         }
         return namedInResponse ? statementSignatures.open(StatementSignature.of(request))
                 : statementSignatures.unannouncedId();
+    }
+
+    /** A PL/SQL block as the pipeline's policy and cache stages see it. */
+    private Statement plSqlStatement(ExecuteRequest request) {
+        return Statement.of(SourceDialect.ORACLE, request.sqlText,
+                request.bindParams.stream().map(b -> b.value).toList(), accessContext);
     }
 
     private static boolean wantsCommit(ExecuteRequest request) {
@@ -2242,27 +2338,36 @@ public final class RequestLoop {
     }
 
     private void handleReexecute(TtcReader r, TtcWriter w, int callNumber, boolean andFetch) throws SQLException {
-        long cursorId = r.readUb4();
-        
-        long numIters = r.readUb4();
-        r.readUb4();
-        long options2 = r.readUb4();
-
-        StatementSignature signature = statementSignatures.get((int) cursorId);
+        long cursorId;
+        long numIters;
+        long options2;
+        StatementSignature signature;
+        List<List<BindParam>> bindRows = List.of(List.of());
+        try {
+            cursorId = r.readUb4();
+            numIters = r.readUb4();
+            r.readUb4();
+            options2 = r.readUb4();
+            signature = statementSignatures.get((int) cursorId);
+            // Same self-delimited multi-row bind shape a fresh Execute uses (see
+            // ExecuteRequestReader#readAllBindValueRows's own javadoc, and ExecuteRequest#bindRows for
+            // how this was confirmed live) -- REEXECUTE shares the identical wire shape for its bind
+            // values, so it needs the same "keep reading rows while the wire has another ROW_DATA tag"
+            // loop rather than reading exactly one, for the same real DML array-execute case.
+            if (signature != null && signature.bindTypes().length > 0) {
+                bindRows = ExecuteRequestReader.readAllBindValueRows(r, signature.bindTypes());
+            }
+        } catch (RuntimeException e) {
+            throw nativeOciLogin ? e : UnreadableRequestException.unreadable(e);
+        }
         if (signature == null) {
+            if (!nativeOciLogin) {
+                throw UnreadableRequestException.unknownCursor(cursorId);
+            }
             throw new IllegalStateException(
                     "REEXECUTE for cursor_id=" + cursorId + " with no prior EXECUTE on this connection to reuse");
         }
         lastSqlText = signature.sql();
-
-        // Same self-delimited multi-row bind shape a fresh Execute uses (see
-        // ExecuteRequestReader#readAllBindValueRows's own javadoc, and ExecuteRequest#bindRows for
-        // how this was confirmed live) -- REEXECUTE shares the identical wire shape for its bind
-        // values, so it needs the same "keep reading rows while the wire has another ROW_DATA tag"
-        // loop rather than reading exactly one, for the same real DML array-execute case.
-        List<List<BindParam>> bindRows = signature.bindTypes().length > 0
-                ? ExecuteRequestReader.readAllBindValueRows(r, signature.bindTypes())
-                : List.of(List.of());
 
         long syntheticOptions = (andFetch ? TtcConstants.EXEC_OPTION_FETCH : 0)
                 | ((options2 & TtcConstants.EXEC_OPTION_COMMIT_REEXECUTE) != 0 ? TtcConstants.EXEC_OPTION_COMMIT : 0);

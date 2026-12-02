@@ -166,53 +166,171 @@ CIDR blocks, or literal hostnames (docker-compose service names, internal DNS).
 
 ### 3.3 SQL Firewall
 
-Runs as its own pipeline stage (`FirewallStage`), first in line — every statement on every
-frontend is checked before routing, translation, or execution. Rules live in a real,
-DBA-managed Postgres table, **not** an env var or app config file, so a DBA can change policy
-with an `UPDATE`/`INSERT` statement and see it apply in milliseconds, no Warp redeploy.
+Runs as its own pipeline stage (`FirewallStage`), first in line: a SQL statement that goes through the
+pipeline is checked before routing, translation, or execution. Relay and native passthrough forward bytes
+without it (§8.1). Rules live in a DBA-managed Postgres table, **not** an env var or app config file, so a
+DBA can change policy with an `UPDATE`/`INSERT` and see it apply without a Warp redeploy.
 
 ```mermaid
 %%{init: {'theme':'base', 'themeVariables': {'primaryColor':'#f0e9f7','primaryTextColor':'#2c1f3d','primaryBorderColor':'#7c5aa6','lineColor':'#7c5aa6','secondaryColor':'#fde9e4','secondaryTextColor':'#2c1f3d','tertiaryColor':'#e2f3ef','tertiaryTextColor':'#2c1f3d','noteBkgColor':'#fde9e4','noteTextColor':'#2c1f3d','noteBorderColor':'#d97a5f','fontSize':'18px','fontFamily':'-apple-system, Helvetica, Arial, sans-serif'}}}%%
 flowchart LR
-    Stmt["Incoming statement\n(any protocol)"] --> Match["Match rules in\npriority order"]
-    Match -->|first ALLOW match| Pass["Forwarded to\nRouterStage"]
-    Match -->|first DENY match| Block["Rejected —\nprotocol-native error\nreturned to client"]
-    Match -->|no rule matches| Default["Fail open or closed\n(deployment choice)"]
+    Stmt["Incoming statement"] --> Match["For each command in it:\nrules in priority order"]
+    Match -->|first match is allow,\nor no match| Pass["All commands passed:\nforwarded"]
+    Match -->|first match is deny| Block["Whole statement rejected,\nprotocol-native error"]
     DBA["DBA: INSERT/UPDATE\nwarp_firewall_rules"] -.LISTEN/NOTIFY,\nno restart.-> Match
 ```
 
-**Table schema** (`warp_firewall_rules`, auto-created, own `LISTEN/NOTIFY` trigger):
+**Table schema** (`warp_firewall_rules`, auto-created, own `LISTEN/NOTIFY` trigger). A rule matches when
+every condition it sets matches; a condition left `NULL` matches anything.
 
 | column | meaning |
 |---|---|
 | `id` | primary key |
-| `priority` | lower evaluates first; first matching rule wins |
-| `action` | `ALLOW` or `DENY` |
-| `statement_type` | `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `DDL` / `*` (any) |
-| `table_pattern` | glob against the target table, schema-qualification optional (`orders` matches both `orders` and `public.orders`) |
-| `sql_pattern` | optional raw regex escape hatch — matched against the full SQL text when a table-level rule isn't expressive enough |
+| `priority` | lower evaluates first; the first rule that matches a command decides it |
+| `action` | `allow` or `deny`, in lower case (the table rejects anything else) |
+| `statement_type` | which command; see below |
+| `table_pattern` | which tables; see below |
+| `sql_pattern` | Java regular expression, case-insensitive, found anywhere in the statement; see below |
 | `enabled` | boolean — disable a rule without deleting it |
-| `description` | free text, shows up in denial logs |
+| `description` | free text; written to the log and included in the error the client gets |
+
+**`statement_type`** is compared with the keyword a command starts with, ignoring case:
+
+| value | matches |
+|---|---|
+| `NULL`, empty, `*`, `ANY` | everything |
+| a command keyword: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `GRANT`, `COPY`, `CALL`, `SET`, ... | a command starting with that word. `SELECT` also matches `TABLE t` |
+| `DDL` | `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `COMMENT` |
+| `WITH` | in a deny rule, any command with a `WITH` clause in front; in an allow rule, only `WITH ... SELECT` |
+
+- The keyword is the command, not everything it does. An upsert (`ON CONFLICT DO UPDATE`,
+  `ON DUPLICATE KEY UPDATE`) is an `INSERT`, `MERGE` is `MERGE` whatever its branches do, and
+  `CREATE TABLE a AS SELECT ...` is `CREATE`. `EXEC` and `EXECUTE` are two different keywords.
+  To close a table to every command, use `table_pattern` with no `statement_type`.
+- What stands in front of a command does not change it: comments, parentheses, the JDBC `{call ...}`
+  escape, a `WITH` clause (`WITH ... DELETE` is a `DELETE`).
+- A statement can perform several commands, and each is checked on its own: a data-modifying common
+  table expression (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), `EXPLAIN ANALYZE <statement>`
+  (both `EXPLAIN` and the statement, which really runs; a plain `EXPLAIN` is only `EXPLAIN`), and
+  `PREPARE p AS <statement>`. The statement is refused if any of them is.
+- SQL Server needs no `;` between the statements of a batch, so there `INSERT`, `UPDATE`, `DELETE`,
+  `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `EXEC`, `EXECUTE`, `GRANT`, `REVOKE`, `DENY`,
+  `BACKUP`, `RESTORE`, `SHUTDOWN`, `KILL` and `DBCC` count as commands wherever in the batch they stand.
+
+**`table_pattern`** is a glob (`*` stands for any characters), ignoring case, compared with each table the
+statement names: after `FROM` and `JOIN` (comma lists included), as the target of `INSERT`, `REPLACE`,
+`UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` or `COPY`, in `USING` of `MERGE`/`DELETE`, and after `INTO` and
+`TABLE`. Quotes, brackets, backticks and comments around a name make no difference.
+
+- In a **deny** rule `orders` also matches `public.orders` and `shop.dbo.orders`. In an **allow** rule it
+  matches only the unqualified name; write `public.orders` to allow that and `orders`, no other schema's.
+- A rule matches a statement if **any** table in it matches. An allow rule therefore also lets through the
+  other tables of a statement that names one it matches: put deny rules for closed tables above it.
+- `*` still needs a table to be named. For a rule that covers every statement, leave `table_pattern` `NULL`.
+- Not seen as table names: the object of `GRANT`/`REVOKE ... ON` written without the word `TABLE`, of
+  `CREATE INDEX ... ON`, views and indexes in `DROP`/`ALTER`, and tables reached through a view, synonym or
+  routine. Use database privileges for those.
+- A deny rule also reads the text after `FROM`, `JOIN`, `TABLE`, `INTO` or a leading `UPDATE` as it
+  stands, comments and string literals included, so it can refuse a statement that only mentions the table.
+
+**`sql_pattern`** is matched against the statement with every comment replaced by one space, so
+`DROP/* x */TABLE t` matches `DROP\s+TABLE`. String literals are part of the text. A deny rule is also
+matched against the text as sent, comments included; an allow rule never is.
+
+**Comments follow the client's dialect:**
+
+| front end | read as comments | notes |
+|---|---|---|
+| Postgres | `--`, `/* */` (nested) | dollar quotes and `E'...'` strings are strings |
+| MySQL | `#`, `--` followed by a space, `/* */` | the inside of `/*! */` and `/*M! */` is code, version number or not |
+| Oracle | `--`, `/* */` | `q'[...]'` strings are strings |
+| SQL Server | `--`, `/* */` (nested) | `[...]` is a name |
+
+Where the database might read the same text differently (a version-gated `/*!` comment it skips, `--`
+without a space on a translated backend, backslash escapes switched on or off, a comment ended by a bare
+carriage return), Warp judges each reading: a deny in any of them refuses the statement, and an allow has
+to hold in all of them.
+
+**Stacked queries** are refused with or without rules: a `;` followed by `SELECT`, `INSERT`, `UPDATE`,
+`DELETE`, `DROP`, `ALTER`, `CREATE`, `GRANT` or `EXEC`, with or without comments between. The text is also
+checked as sent, so `';delete'` inside a string or comment is refused too.
+
+**Default.** A command that no rule matches is allowed. For default-deny, end the list with a `deny` rule
+that has no `statement_type`, `table_pattern` or `sql_pattern`; it applies to `SET` and other housekeeping
+statements a driver sends too, so allow above it what yours needs. A `sql_pattern` that is not a valid
+regular expression keeps the whole table from loading, so check one before inserting it. If the rules
+cannot be read at startup (for that reason, or because the table is unreachable), Warp logs a warning and
+starts with **no rules**.
+
+**What the firewall cannot judge:** SQL held in a string for the database to run (`EXEC('...')` is an
+`EXEC` and MySQL's `PREPARE ... FROM '...'` a `PREPARE`, whatever the string says); what a procedure,
+function or trigger does; a second `SELECT` in a SQL Server batch written without `;`; Postgres `U&"..."`
+escaped names. It is a guard in front of the database, not a replacement for `GRANT`s and row-level
+security.
 
 **Example policy:**
 
-| priority | action | statement_type | table_pattern | description |
-|---|---|---|---|---|
-| 10 | DENY | DELETE | `*orders*` | block bulk order deletes from any app |
-| 20 | DENY | `*` | `*pii_*` | block all access (read or write) to PII-prefixed tables |
-| 30 | DENY | `*` | `*` *(sql_pattern: `(?i)DROP\s+TABLE`)* | block DDL drops regardless of table name |
-| 100 | ALLOW | `*` | `*` | default allow — everything not matched above |
+| priority | action | statement_type | table_pattern | sql_pattern | description |
+|---|---|---|---|---|---|
+| 10 | `deny` | `DELETE` | `*orders*` | | no order deletes from any app |
+| 20 | `deny` | | `*pii_*` | | no access of any kind to PII-prefixed tables |
+| 30 | `deny` | `DROP` | | | no drops |
+| 40 | `deny` | | | `\bpg_sleep\s*\(` | no sleeping queries |
 
-**Config surface** — configured, like every other feature, from **either**:
+```sql
+INSERT INTO warp_firewall_rules (priority, action, statement_type, table_pattern, description)
+VALUES (10, 'deny', 'DELETE', '*orders*', 'no order deletes from any app');
+```
 
-- a plain SQL `INSERT INTO warp_firewall_rules (...)` (the intended day-to-day DBA path —
-  no application deploy involved at all), or
-- the equivalent Postgres stored procedure Warp ships (wraps the same insert/update with
-  validation), for teams that prefer calling a procedure over hand-writing DML.
+Rules are edited with SQL on that table, or on the admin console's *SQL Firewall* page
+(`/api/firewall-rules`). The table's `NOTIFY` trigger pushes changes to every running Warp process, the
+same hot-reload mechanism as `warp_config`.
 
-Changes are pushed to every running Warp process instantly via the table's `NOTIFY`
-trigger — matches the same hot-reload mechanism used by `warp_config`, `ClientAcl`, and
-`TrustedBackendHosts`.
+#### 3.3.1 PL/SQL blocks (orawire): firewall and access control
+
+orawire runs a PL/SQL block itself, outside the pipeline's backend, and sends it exactly as the client
+wrote it. It asks the SQL firewall and access control first, and runs only the blocks they can judge:
+
+| orawire mode | Runs | Everything else |
+|---|---|---|
+| Bridge, or dual-exec with Oracle | A block holding **one call of an unqualified procedure**, with a parenthesised argument list and one bind variable per parameter: `BEGIN proc(:1, :2); END;` (JDBC `{call proc(?, ?)}`). Comments are allowed. At most one parameter may be `OUT`, and not a `REF CURSOR` | Refused with `ORA-01031`: other anonymous blocks, `DECLARE`, labels, a second statement, package- or schema-qualified calls, function calls, quoted names, `q'...'` literals, conditional compilation |
+| Emulate (Postgres) | With `pg_oracle` installed, a block holding **one call of a supported built-in** (`dbms_output.put_line`, `dbms_random.value`, …) with bind variables as its arguments | Refused: PL/SQL needs a real Oracle backend |
+| Relay | Not inspected: raw byte relay (§8.1.1) | — |
+
+A comment or a label in front does not make a block an ordinary statement; it is held to the same rules.
+Every execution is checked, re-executions of the same `CallableStatement` included.
+`BEGIN warp_invalidate(...); END;` is answered by Warp itself (§8.2.1).
+
+- **Firewall.** Rules apply to the block's text. To block a procedure, use `sql_pattern` (for example
+  `\bpurge_orders\b`): a call usually names no table, so a `table_pattern` rule only matches tables written
+  in the block (in a subquery argument, say). A refusal looks like that of any other statement, and
+  nothing is looked up or run on the backend for it.
+- **Access control.** A block cannot be rewritten, so where a row filter or a column mask would change the
+  statement it is refused with `ORA-01031` instead; whatever access control would reject is rejected too.
+- **What neither can see:** what a procedure does inside the database, as with `CALL` on any protocol.
+  Control that with the database's own `EXECUTE` grants and row-level security.
+- QoS admission control, workload capture, statement statistics and routing do not apply to PL/SQL calls.
+
+#### 3.3.2 Access control: which statements it covers
+
+Row filters and column grants (the access policy) run right after the firewall and read a statement the
+same way: comments, quoting and the client's dialect.
+
+- **Row filters** apply to a statement that reads a matching table, or updates or deletes its rows
+  (`UPDATE t`, and `DELETE t` without `FROM`, included). `filter_column = ?` is added to the statement's
+  `WHERE`, an existing condition being put in parentheses.
+- Where a `WHERE` cannot narrow it, the statement is refused (SQLSTATE `42501`): `MERGE`, `TRUNCATE`,
+  `TABLE t`, `COPY t TO`, a statement starting with `(`, a text holding more than one statement, or one
+  where the database's possible readings put the condition in different places.
+- **Column grants** apply to a statement that names a matching table and names the column outside comments.
+  `on_violation: mask` is refused for a statement that updates, deletes or merges, where a `NULL` in the
+  column's place would change what is written or which rows are removed.
+- `table_pattern` here is a regular expression matched against the name as written, so `^orders$` does not
+  match `public.orders`; write `(^|\.)orders$` for both.
+- **Limits of the rewrite:** the condition is added to the outer statement (in a `UNION`, to its last
+  branch only), so a filtered table that appears only in a subquery or an earlier branch is not narrowed;
+  `INSERT` and upserts are not filtered, and an `UPDATE` may write another value into `filter_column`. Where
+  that must be impossible, use the database's row-level security.
 
 ### 3.4 Authentication
 
@@ -404,10 +522,25 @@ with two real, separate JVM processes joining one real Ignite cluster: a plan/st
 process was immediately visible to the other.
 
 **Deliberately narrow scope, still**: a fresh Calcite connection per statement (no connection
-cache), no native RLS/VPD session pass-through for the federated connection (`AccessControlStage`'s
-own row-filter/column-mask SQL rewriting, run earlier in the pipeline, is the only enforcement),
-and a statement referencing more than 2 federated backends in one query falls straight through to
+cache), and a statement referencing more than 2 federated backends in one query falls straight through to
 scatter-gather's own broadcast-and-merge behavior, unfiltered.
+
+#### 4.3.1 Firewall and access control on federated queries
+
+A query federated across backends (`SchemaFederationStage` for schema rules, or schema auto-discovery for
+plain table names) is held to the same rules as any other statement, whether it comes from a wire client,
+`execute_sql` or `query_federated`:
+
+| Control | On a federated query |
+|---|---|
+| SQL firewall (§3.3) | Judges the statement as the client wrote it. A refused statement opens no federated connection |
+| Row filters and column masks | Rewrite the statement before it is federated. Where Calcite cannot run the result (a filter column present in more than one of the joined tables is ambiguous, say) the query fails with that error; it never runs without the rule |
+| Native row-level security (`WARP_ACCESS_NATIVE_RLS_DIALECTS`, Postgres and Oracle) | Each mounted backend of a named dialect gets the caller's session context. Such a query always takes the sequential path, not the parallel join engine, whose own connections carry no session context |
+| Workload capture | Records the statement |
+| QoS admission control, result cache, rollups, statement statistics, query repair | **Not applied**: these run after federation in the pipeline |
+
+A statement with bind parameters, whether the client's own or the one a row filter adds, is prepared by
+Calcite from its text, so the values stay parameters all the way to the backends.
 
 **Real, declarative per-table sharding (`WARP_TABLE_SHARDS`).** Everything above (`ShardRule`)
 needs a client to type a schema-qualifier prefix like `public.` in every query just to opt a
@@ -2797,8 +2930,8 @@ are identical — see the note after the table) so it gets a single row.
 |---|---|---|---|---|---|---|---|---|
 | pgwire | Emulate (only mode) | Yes | Yes — many-to-few, `WARP_POOL_MAX_SIZE` | N/A — no dialect gap to bridge (Postgres→Postgres) | N/A | N/A | Warp `CredentialStore` (`WARP_AUTH_USER`/`_PASSWORD`) | 0.44ms |
 | orawire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real Oracle's own session, untouched by Warp) | Client's real O5LOGON credentials, verified by real Oracle | 0.36ms |
-| orawire | Bridge | Yes | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
-| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
+| orawire | Bridge | Yes (PL/SQL: single calls only, firewall and access control but no QoS, §3.3.1) | Yes, many-to-few — `OracleBridgePool` | No — verbatim Oracle SQL | N/A (Bridge talks to real Oracle directly, no Shim involved) | Partial — `DBMS_SESSION.RESET_PACKAGE` run; `ALTER SESSION`, temp tables, NLS settings **not** reset | Separate: `WARP_ORACLE_BRIDGE_LOGIN_CREDENTIALS` (or Warp `CredentialStore`) vs. the pool's own shared `WARP_ORACLE_USER`/`_PASSWORD` | 0.58ms |
+| orawire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — Oracle SQL → Postgres | Yes — `pg_oracle`: `TO_CHAR`/`TO_DATE` schema-qualified when present (degrades to plain `to_char`/`to_date` when absent, §8.1.4); a narrow `ShimBuiltinCatalog` allowlist reaches specific PL/SQL scalar builtins (`dbms_output.put_line`, `dbms_random.random`/`value`, …) when the block is exactly that one call, subject to the firewall and access control (§3.3.1) — everything else PL/SQL-shaped is refused cleanly with a helpful error, not silently mistranslated | N/A | Warp `CredentialStore` | 0.49ms |
 | mywire | Relay | No | No — 1 raw socket per session | No — raw byte relay | N/A | N/A (real MySQL's own session, untouched by Warp) | Client's real MySQL credentials, verified by real MySQL | 0.31ms |
 | mywire | Bridge | Yes | Yes, many-to-few — `MySqlBridgePool` | No — verbatim MySQL SQL | N/A | None — session variables and temp tables are **not** reset (disclosed gap, same shape as orawire's pre-package-variable-fix state) | Warp `CredentialStore` vs. the pool's own shared `WARP_MYSQL_USER`/`_PASSWORD` | 0.83ms |
 | mywire | Emulate | Yes | Yes, many-to-few — configured Postgres pool | Yes — MySQL SQL → Postgres | Yes — `pg_mysql`: `LAST_INSERT_ID()`/`GROUP_CONCAT()`/`DATE_FORMAT()` and friends work via unqualified-name resolution when present; `SHOW COLUMNS`/`DESCRIBE`/`SHOW INDEX`/`SHOW VARIABLES`/`SHOW CREATE TABLE` refuse cleanly when absent (no plain-Postgres equivalent exists, §8.1.4) | N/A | Warp `CredentialStore` | 0.50ms |
@@ -2973,7 +3106,8 @@ WARP_CACHE_PROCEDURE_TABLES="close_month=invoices,ledger; billing.recalc=order_t
 
 - Applies to `CALL`/`EXEC`, to a block made only of listed calls (`BEGIN a; b(:1); END;`), and to a
   listed function appearing as `name(...)` anywhere in another statement. A block or batch containing
-  anything else still invalidates everything.
+  anything else still invalidates everything. (orawire itself runs only a PL/SQL block that holds a
+  single call, §3.3.1.)
 - A name without a schema matches in any schema; the more specific entry wins.
 - A function written without parentheses (Oracle allows `SELECT my_fn FROM dual`) is not recognised; use
   the comment hint for that statement.
@@ -3278,7 +3412,18 @@ learns which evidence to seek from, not something to embed into the model's own 
 | `sample_rows` | A representative sample of rows | Same row-cap syntax split as `compare_groups` |
 | `find_outliers` | Rows more than *threshold* standard deviations from the column's own mean (z-score), most extreme first | Same stddev-function and row-cap differences as `column_stats`/`compare_groups` |
 | `find_join_path` | Real breadth-first search over the schema's own foreign keys — the shortest JOIN chain between two tables, as a hop list plus ready-to-use JOIN SQL | Postgres/MySQL/SQL Server share one ANSI query (`information_schema.referential_constraints` joined to `key_column_usage` twice); Oracle uses `user_constraints`/`user_cons_columns` (no `information_schema` at all) |
-| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool |
+| `explain_sql` | A real EXPLAIN plan, no LLM narration (unlike the Postgres-only `explain_query`) | Postgres/MySQL: one `EXPLAIN ... FORMAT JSON` statement, never executes the query. Oracle: `EXPLAIN PLAN FOR` then `DBMS_XPLAN.DISPLAY()` reads the plan back from the session's own `PLAN_TABLE` — two statements, same connection. SQL Server: `SET SHOWPLAN_ALL ON` puts the whole session into plan-only mode for the next statement — genuinely different in kind, not just spelling, and must be turned back `OFF` before the connection returns to its pool. Firewall and access control apply in every mode (below) |
+
+**Firewall and access control.** `query_federated` and `explain_sql` obey the rules `execute_sql` does, for the
+calling user:
+
+- `query_federated` runs through the same pipeline as `execute_sql`, federated or not: rows are filtered, columns
+  masked, or the query is refused with the rule's own error. What applies to a federated query is listed in §4.3.1.
+- `explain_sql` first shows the firewall the statement **without** the `EXPLAIN` in front, so a rule on a statement
+  type (`SELECT`, `DELETE`) still matches. On Postgres and MySQL, row filters and column masks then rewrite the
+  statement being explained. On **Oracle and SQL Server** the statement is explained exactly as sent, so where a row
+  filter or a column mask would have to change it, it is refused (SQLSTATE `42501`), as is whatever access control
+  rejects outright. A refused statement is not sent to the backend.
 
 Table/column/group-by identifiers arrive as free-form tool arguments and get interpolated
 directly into SQL text (bind parameters can't stand in for identifiers) — every tool validates

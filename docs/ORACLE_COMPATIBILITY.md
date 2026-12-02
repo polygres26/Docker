@@ -48,6 +48,23 @@ Oracle database, including cross-database DATABASE LINK queries.
 In this mode, Python, Java (JDBC), and SQLcl all work reliably against either target. SQL\*Plus
 works for statements that do not return a DATE column; a DATE-returning query still hangs it, so use a Python or Java-based tool for those until this is resolved. A `table@link` query is not supported in this mode (the link name is not routed anywhere); in Bridge mode a real Oracle `DATABASE LINK` works because the SQL goes to the real Oracle unchanged.
 
+### Requests Warp cannot read
+
+In point-to-another-database mode, when a thin client (Python or Java) sends a request Warp cannot
+read, Warp runs nothing from it, rolls back the uncommitted transaction and ends the session with
+`ORA-00028`; the message says why. The driver marks the connection closed, so a pool replaces it.
+Today this happens with:
+
+- `BOOLEAN`, `BINARY_FLOAT` and `BINARY_DOUBLE` bind variables (JDBC `setBoolean`, `setBinaryFloat`,
+  `setBinaryDouble`), and any other bind type Warp does not decode
+- JDBC column defines (`defineColumnType`)
+- SQL text or bind values too large for one network packet (about 8 KB)
+- from python-oracledb, SQL statements longer than 252 bytes, or 9–13 or 28–32 bytes long, and some
+  statements that begin with a comment (gaps in how Warp reads its requests)
+
+SQL\*Plus and DATABASE LINK connections lay their requests out differently and are not refused this
+way.
+
 ## What this means for you
 
 - **If you're pointing Warp at a real Oracle database**, use whichever tool you already use today

@@ -113,6 +113,30 @@ public final class TnsPacketReader {
         return new TnsPacket(type, flags, payload);
     }
 
+    /**
+     * Reads and throws away whatever the client is still sending, until it has been quiet for a moment (or for a
+     * few seconds at most). For a request that is being refused on a connection about to be closed; nothing read
+     * from the connection afterwards could be trusted to be the start of a message.
+     */
+    public void discardPendingInput() throws IOException {
+        pending.clear();
+        byte[] sink = new byte[8192];
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        long quiet = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200);
+        long lastData = System.nanoTime();
+        while (System.nanoTime() < deadline && System.nanoTime() - lastData < quiet) {
+            int available = in.available();
+            if (available > 0) {
+                if (in.read(sink, 0, Math.min(available, sink.length)) < 0) {
+                    return;
+                }
+                lastData = System.nanoTime();
+            } else {
+                java.util.concurrent.locks.LockSupport.parkNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(5));
+            }
+        }
+    }
+
     /** Called by a connect/negotiate/login stage after it finishes parsing a packet it got from
      * {@link #readPacket()}, with how many of that packet's payload bytes it actually consumed.
      * Any remainder is queued at the FRONT, so it's what the very next {@link #readPacket()} call

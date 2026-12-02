@@ -89,6 +89,8 @@ public final class RouterStage implements PipelineStage {
     // writes the SAME StatisticsStore/SqlPlanStore, not one per stage.
     private volatile StatisticsStore statisticsStore;
     private volatile SqlPlanStore planStore;
+    private volatile java.util.Map<SourceDialect, com.sayonora.warp.core.access.NativeRlsSessionInitializer>
+            nativeRlsInitializers = java.util.Map.of();
 
     private final BackendRegistry backendRegistry;
 
@@ -110,6 +112,23 @@ public final class RouterStage implements PipelineStage {
             }
         }
         return null;
+    }
+
+    /** The native RLS/VPD initializers for federated mounts, for a federation stage built per statement. */
+    public void setNativeRlsInitializers(
+            java.util.Map<SourceDialect, com.sayonora.warp.core.access.NativeRlsSessionInitializer> initializers) {
+        this.nativeRlsInitializers = java.util.Map.copyOf(initializers);
+    }
+
+    /** As {@link #statisticsStoreIn}, for {@link #setNativeRlsInitializers}; empty when there are none. */
+    public static java.util.Map<SourceDialect, com.sayonora.warp.core.access.NativeRlsSessionInitializer>
+            nativeRlsInitializersIn(List<PipelineStage> stages) {
+        for (PipelineStage stage : stages) {
+            if (stage instanceof RouterStage router) {
+                return router.nativeRlsInitializers;
+            }
+        }
+        return java.util.Map.of();
     }
 
     /** As {@link #statisticsStoreIn}, for the plan-history store. */

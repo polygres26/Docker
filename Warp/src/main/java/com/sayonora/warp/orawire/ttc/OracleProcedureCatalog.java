@@ -8,8 +8,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Resolves a PL/SQL procedure or function's parameter directions (IN/OUT/IN OUT) from Oracle's own
@@ -45,24 +43,10 @@ public final class OracleProcedureCatalog {
         }
     }
 
-    private static final Pattern PROC_CALL_PATTERN = Pattern.compile(
-            "^\\s*BEGIN\\s(?:\\s|/\\*.*?\\*/)*([A-Za-z0-9_$]+)\\s*\\(", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-
     // Session-scoped: cheap to recompute per connection, and a schema's procedure signatures
     // don't change mid-session for any real client -- avoids one dictionary round trip per call
     // for a procedure invoked repeatedly (the overwhelmingly common case).
     private final Map<String, List<ArgumentInfo>> cache = new ConcurrentHashMap<>();
-
-    /** Extracts the called procedure's bare name from a PL/SQL anonymous block shaped like
-     * {@code BEGIN proc_name(:1, :2, :3); END;} -- the shape a real JDBC driver's own {@code CallableStatement}
-     * produces for {@code {call proc_name(?, ?, ?)}}, confirmed live via byte capture. Returns
-     * {@code null} for any other shape (a real anonymous block with actual PL/SQL logic, not a
-     * single procedure call) -- those aren't resolvable against a single procedure's signature and
-     * are out of this class's scope entirely. */
-    public static String extractProcedureName(String plsqlBlock) {
-        Matcher m = PROC_CALL_PATTERN.matcher(plsqlBlock);
-        return m.find() ? m.group(1) : null;
-    }
 
     /** @throws SQLException if the name doesn't resolve to exactly one procedure/function's
      *      argument list, or the dictionary query itself fails. */

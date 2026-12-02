@@ -1,13 +1,15 @@
 package com.sayonora.warp.orawire.ttc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
 /**
- * Regression coverage for TWO real, opposite-direction bugs found live at this exact field,
- * against two genuine Oracle clients:
+ * Regression coverage for the SQL text of an Execute request, the field real Oracle clients frame differently. It began with two
+ * opposite-direction bugs found live against two genuine Oracle clients:
  *
  * <ul>
  *   <li>A real SQLcl client sends NO redundant length-prefix byte before SQL text. The original
@@ -26,20 +28,43 @@ import org.junit.jupiter.api.Test;
  *
  * <p>Neither client's own identity is available to key off here, and using one would be the
  * wrong signal anyway -- Oracle's wire protocol is opcode/content-driven, not client-driven.
- * {@link ExecuteRequestReader#read} instead reads BOTH candidate windows (marker skipped and
- * not) and keeps whichever one actually decodes to a real SQL statement (starts with a real SQL
- * keyword) -- a signal that's genuinely unambiguous regardless of which client sent it.
+ * {@link ExecuteRequestReader#read} tells the framings apart from the bytes: the first byte, and when
+ * that equals the statement's length, the byte just past where bare text would end. Longer
+ * python-oracledb statements arrive in chunks, a third framing. The text itself is not consulted:
+ * choosing by whether it started like SQL misread a length byte that passes for white space.
  */
 class ExecuteRequestReaderTest {
 
-    /** Builds a minimal, valid Execute-request payload (matching {@link ExecuteRequestReader#read}'s
-     * exact field order) around one SQL statement -- no binds, no defines, a fresh parse.
-     * {@code redundantLengthPrefix} reproduces the real python-oracledb wire shape (a byte equal
-     * to the SQL's own length, immediately before the SQL bytes) when {@code true}; {@code false}
-     * reproduces the real SQLcl shape (no such byte at all). */
+    /** How a client puts the SQL text on the wire; all three captured live (ojdbc11 23.8, python-oracledb 4.0.2 thin mode). */
+    private enum Framing {
+        /** ojdbc: the text and nothing else, whatever its length. */
+        BARE,
+        /** python-oracledb up to {@value #LAST_SHORT_LENGTH} bytes: one byte repeating the length, then the text. */
+        LENGTH_BYTE,
+        /** python-oracledb beyond that: 0xFE, then (length, bytes) chunks of at most 32767 bytes, then a zero length. */
+        CHUNKED
+    }
+
+    private static final int LAST_SHORT_LENGTH = 252;
+    private static final int PYTHON_CHUNK_SIZE = 32767;
+
     private static byte[] buildExecuteRequestPayload(String sql, boolean redundantLengthPrefix) {
+        return buildExecuteRequestPayload(sql, redundantLengthPrefix ? Framing.LENGTH_BYTE : Framing.BARE);
+    }
+
+    private static byte[] buildPythonOracledbPayload(String sql) {
+        return buildExecuteRequestPayload(sql, utf8(sql).length > LAST_SHORT_LENGTH ? Framing.CHUNKED : Framing.LENGTH_BYTE);
+    }
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Builds a minimal, valid Execute-request payload (matching {@link ExecuteRequestReader#read}'s
+     * exact field order) around one SQL statement -- no binds, no defines, a fresh parse. */
+    private static byte[] buildExecuteRequestPayload(String sql, Framing framing) {
         TtcWriter w = new TtcWriter();
-        byte[] sqlBytes = sql.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] sqlBytes = utf8(sql);
 
         w.writeUb4(0);                 // options
         w.writeUb4(0);                 // cursorId
@@ -85,23 +110,29 @@ class ExecuteRequestReaderTest {
         w.writeUint8(0);
         w.writeUb4(0);
 
-        // freshParse branch: (real python-oracledb only) a redundant length-echo byte, then the
-        // raw SQL bytes, then a trailing ub4.
-        if (redundantLengthPrefix) {
-            w.writeUint8(sqlBytes.length);
+        switch (framing) {
+            case BARE -> w.writeRaw(sqlBytes);
+            case LENGTH_BYTE -> {
+                w.writeUint8(sqlBytes.length);
+                w.writeRaw(sqlBytes);
+            }
+            case CHUNKED -> {
+                w.writeUint8(TtcConstants.TNS_LONG_LENGTH_INDICATOR);
+                for (int from = 0; from < sqlBytes.length; from += PYTHON_CHUNK_SIZE) {
+                    byte[] chunk = java.util.Arrays.copyOfRange(sqlBytes, from, Math.min(sqlBytes.length, from + PYTHON_CHUNK_SIZE));
+                    w.writeUb4(chunk.length);
+                    w.writeRaw(chunk);
+                }
+                w.writeUb4(0);
+            }
         }
-        w.writeRaw(sqlBytes);
-        w.writeUb4(0);
 
-        w.writeUb4(0);
-        for (int i = 0; i < 4; i++) w.writeUb4(0);
-        w.writeUb4(0);
-        w.writeUb4(0);                 // isQueryField
-        w.writeUb4(0);
-        w.writeUb4(0);
-        w.writeUb4(0);
-        w.writeUb4(0);
-        w.writeUb4(0);
+        // the 13 integers that follow the text, as both real clients send them for a first execute
+        w.writeUb4(1);
+        w.writeUb4(1);
+        for (int i = 0; i < 7; i++) w.writeUb4(0);
+        w.writeUb4(0x8000);
+        for (int i = 0; i < 3; i++) w.writeUb4(0);
 
         return w.toByteArray();
     }
@@ -203,6 +234,193 @@ class ExecuteRequestReaderTest {
         assertEquals((int) 'C', result.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
                 "test fixture must actually hit the collision (length == first char's ASCII value) to be meaningful");
         return result;
+    }
+
+    /** An Execute request captured live, from its function-call header on; the reader is handed what {@code RequestLoop} hands it. */
+    private static TtcReader captured(String hex) {
+        TtcReader r = new TtcReader(java.util.HexFormat.of().parseHex(hex));
+        r.skip(4); // message type, function code, sequence number, token
+        return r;
+    }
+
+    private static ExecuteRequest readWholeMessage(TtcReader r) {
+        ExecuteRequest request = ExecuteRequestReader.read(r);
+        assertFalse(r.hasRemaining(), "bytes left unread: the reader is out of step with the message");
+        return request;
+    }
+
+    /** 32 bytes, so the length byte in front of the text is a space: it was read as leading white space and the client hung. */
+    @Test
+    void aCapturedPythonOracledbStatementWhoseLengthByteIsASpaceIsReadExactly() {
+        ExecuteRequest request = readWholeMessage(captured(
+                "035e03000280210001012001010d0000000101047fffffff0000000000000000000000010000000000000000000000000000"
+                + "002044454c4554452046524f4d206c635f7079205748455245206964203d2031303001010101000000000000000280000000"
+                + "00"));
+
+        assertEquals("DELETE FROM lc_py WHERE id = 100", request.sqlText);
+    }
+
+    @Test
+    void aCapturedPythonOracledbStatementWhoseLengthByteIsASpaceKeepsItsBindValue() {
+        ExecuteRequest request = readWholeMessage(captured(
+                "035e03000280290001012001010d0000000101047fffffff0101010000000000000000000100000000000000000000000000"
+                + "00002044454c4554452046524f4d206c635f7079205748455245206964203d203a3130010101010000000000000002800000"
+                + "000002010000011600000000000000000702c202"));
+
+        assertEquals("DELETE FROM lc_py WHERE id = :10", request.sqlText);
+        assertEquals(1, request.bindParams.size());
+        assertEquals(100L, request.bindParams.get(0).value);
+    }
+
+    /** From 253 bytes on python-oracledb sends the text in chunks. */
+    @Test
+    void aCapturedPythonOracledbStatementSentInChunksIsReadExactly() {
+        String head = "UPDATE lc_py SET name = '";
+        String tail = "' WHERE id = 1";
+        String sql = head + "x".repeat(253 - head.length() - tail.length()) + tail;
+        ExecuteRequest request = readWholeMessage(captured(
+                "035e0300028021000101fd01010d0000000101047fffffff0000000000000000000000010000000000000000000000000000"
+                + "00fe01fd" + java.util.HexFormat.of().formatHex(utf8(sql)) + "00"
+                + "0101010100000000000000028000000000"));
+
+        assertEquals(sql, request.sqlText);
+    }
+
+    @Test
+    void aCapturedPythonOracledbNonAsciiStatementIsReadExactly() {
+        ExecuteRequest request = readWholeMessage(captured(
+                "035e03000280610001012401010d0000000102047fffffff0000000000000000000000010000000000000000000000000000"
+                + "002453454c454354202768c3a96c6c6f2077c3b6726c6420e282ac272046524f4d206475616c010100000000000001010002"
+                + "8000000000"));
+
+        assertEquals("SELECT 'h\u00e9llo w\u00f6rld \u20ac' FROM dual", request.sqlText);
+        assertTrue(request.isQuery());
+    }
+
+    /** ojdbc sends no length byte; here the text's own first character, a space, equals its length of 32. */
+    @Test
+    void aCapturedOjdbcStatementWhoseFirstCharacterEqualsItsLengthIsReadExactly() {
+        ExecuteRequest request = readWholeMessage(captured(
+                "035e03000281210001012001010d00000000047fffffff000000000000000000000001000000000001010101000000000000"
+                + "002044454c4554452046524f4d206c635f6a64205748455245206964203d203130010101010000000000000002c000000000"));
+
+        assertEquals(" DELETE FROM lc_jd WHERE id = 10", request.sqlText);
+    }
+
+    /** Every length up to well past both framing boundaries, then some large ones (the last two take more than one chunk). */
+    private static java.util.stream.IntStream lengths() {
+        return java.util.stream.IntStream.concat(java.util.stream.IntStream.rangeClosed(1, 1200),
+                java.util.stream.IntStream.of(4000, 7000, 32767, 32768, 70000));
+    }
+
+    @Test
+    void everyStatementLengthFromPythonOracledbIsReadExactly() {
+        lengths().forEach(n -> assertRoundTrip(asciiStatement(n), true));
+    }
+
+    @Test
+    void everyStatementLengthFromOjdbcIsReadExactly() {
+        lengths().forEach(n -> assertRoundTrip(asciiStatement(n), false));
+    }
+
+    /** The length on the wire counts bytes, and a chunk boundary may fall inside a character. */
+    @Test
+    void nonAsciiStatementsOfEveryLengthAreReadExactly() {
+        lengths().filter(n -> n >= 8).forEach(n -> {
+            assertRoundTrip(nonAsciiStatement(n), true);
+            assertRoundTrip(nonAsciiStatement(n), false);
+        });
+        String splitCharacter = "SELECT '" + "a".repeat(PYTHON_CHUNK_SIZE - 9) + "\u20ac' FROM dual";
+        assertRoundTrip(splitCharacter, true);
+    }
+
+    /** The choice of framing must not rest on the text beginning with a known word: an ojdbc statement that opens with a parenthesis
+     * was read one byte out, and python-oracledb hung on anything the word list did not name. */
+    @Test
+    void statementsThatDoNotBeginWithAKnownWordAreReadExactly() {
+        for (String sql : java.util.List.of(
+                "(SELECT 1 FROM dual) UNION (SELECT 2 FROM dual)",
+                "PURGE RECYCLEBIN",
+                "FLASHBACK TABLE t TO BEFORE DROP",
+                "<<outer>> BEGIN NULL; END;",
+                "\t\r\n SELECT 1 FROM dual\n")) {
+            assertRoundTrip(sql, true);
+            assertRoundTrip(sql, false);
+        }
+    }
+
+    /** Text that begins with the very character whose code is its length, for every character a statement can plausibly start with. */
+    @Test
+    void anOjdbcStatementBeginningWithTheCharacterOfItsOwnLengthIsNotMistakenForALengthByte() {
+        java.util.stream.IntStream.concat(java.util.stream.IntStream.rangeClosed(9, 13), java.util.stream.IntStream.range(32, 127))
+                .forEach(n -> assertRoundTrip((char) n + asciiStatement(n - 1), false));
+    }
+
+    /** A chunked text that does not add up to the declared length is refused, so the caller sees a parse failure. */
+    @Test
+    void aChunkedTextThatDoesNotMatchTheDeclaredLengthIsRefused() {
+        for (int declared : new int[] {299, 301}) {
+            byte[] payload = buildExecuteRequestPayload(asciiStatement(300), Framing.CHUNKED);
+            assertEquals(300 & 0xFF, payload[5] & 0xFF, "fixture: the declared length's low byte");
+            payload[5] = (byte) declared;
+
+            assertThrows(UnsupportedOperationException.class, () -> ExecuteRequestReader.read(new TtcReader(payload)),
+                    "declared " + declared);
+        }
+    }
+
+    /** A chunk length read from the wrong place must not be taken as a size to allocate. */
+    @Test
+    void anImpossibleChunkLengthIsRefused() {
+        byte[] payload = buildExecuteRequestPayload(asciiStatement(300), Framing.CHUNKED);
+        int indicator = 0;
+        while ((payload[indicator] & 0xFF) != TtcConstants.TNS_LONG_LENGTH_INDICATOR) {
+            indicator++;
+        }
+        byte[] corrupt = java.util.Arrays.copyOf(payload, indicator + 6);
+        corrupt[indicator + 1] = 4;
+        java.util.Arrays.fill(corrupt, indicator + 2, indicator + 6, (byte) 0xFF);
+
+        assertThrows(UnsupportedOperationException.class, () -> ExecuteRequestReader.read(new TtcReader(corrupt)));
+    }
+
+    /** What the reader sees of a statement too large for one network packet: only its beginning. */
+    @Test
+    void aChunkedTextCutOffByTheEndOfThePacketSaysSo() {
+        byte[] whole = buildExecuteRequestPayload(asciiStatement(9000), Framing.CHUNKED);
+        byte[] firstPacket = java.util.Arrays.copyOf(whole, 8182);
+
+        UnsupportedOperationException refused = assertThrows(UnsupportedOperationException.class,
+                () -> ExecuteRequestReader.read(new TtcReader(firstPacket)));
+
+        assertTrue(refused.getMessage().contains("network packet"), refused.getMessage());
+    }
+
+    private static void assertRoundTrip(String sql, boolean pythonOracledb) {
+        String label = (pythonOracledb ? "python-oracledb" : "ojdbc") + ", " + utf8(sql).length + " bytes";
+        TtcReader r = new TtcReader(pythonOracledb ? buildPythonOracledbPayload(sql) : buildExecuteRequestPayload(sql, Framing.BARE));
+
+        ExecuteRequest request = ExecuteRequestReader.read(r);
+
+        assertEquals(sql, request.sqlText, label);
+        assertFalse(r.hasRemaining(), "bytes left unread, " + label);
+    }
+
+    /** A statement of exactly {@code length} bytes (cut short when {@code length} is too small for a whole one). */
+    private static String asciiStatement(int length) {
+        String head = "DELETE FROM lc_py WHERE name = '";
+        return length <= head.length() ? head.substring(0, length) : head + "x".repeat(length - head.length() - 1) + "'";
+    }
+
+    /** As {@link #asciiStatement}, filled with two- and three-byte characters. */
+    private static String nonAsciiStatement(int length) {
+        StringBuilder sql = new StringBuilder("SELECT '");
+        int bytes = sql.length();
+        while (bytes + 5 <= length) {
+            sql.append("\u00e9\u20ac");
+            bytes += 5;
+        }
+        return sql.append("x".repeat(length - bytes)).toString();
     }
 
     @Test
