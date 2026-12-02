@@ -54,6 +54,9 @@ public final class MssqlWireSessionHandler implements Runnable {
     private final CredentialStore credentials = new CredentialStore();
     private final JdbcBackendExecutor terminalExecutor;
     private final RoutingBackendExecutor routingExecutor;
+    // Native (bridge) mode: the session's connection to the real SQL Server backend, held for as long as the server says
+    // a transaction is open on it; see NativeBackendSession. Null in translated mode, which uses the lease.
+    private final com.sayonora.warp.core.NativeBackendSession nativeSession;
     private final StatementPipeline pipeline;
     // Real gap found auditing this frontend for GA transparency: every statement used to open a
     // BRAND NEW backend connection, execute, and close -- meaning BEGIN TRAN/COMMIT TRAN/ROLLBACK
@@ -180,8 +183,25 @@ public final class MssqlWireSessionHandler implements Runnable {
         this.terminalExecutor.bindLease(lease);
         this.routingExecutor.withSessionStatePredicate(
                 () -> lease.hasSettings() || lease.isPinned() || lease.inTransaction());
+        this.nativeSession = options.mssqlwireNativeBackend() && backendRegistry != null
+                ? new com.sayonora.warp.core.NativeBackendSession(backendRegistry, nativeBackendName(options),
+                        MssqlNativeTransactions.ENGINE, routingExecutor)
+                : null;
         this.roleAuthCache = roleAuthCache;
         this.auditLog = auditLog;
+    }
+
+    private static String nativeBackendName(ServerOptions options) {
+        return options.mssqlwireNativeViaDualPort()
+                ? BackendRegistry.MSSQL_NATIVE_DUAL_PORT_NAME
+                : BackendRegistry.MSSQL_NATIVE_DEFAULT_NAME;
+    }
+
+    /** True if the client's statements run on this session's own native backend connection. A session routed at connect
+     * time to a backend it may not leave never uses that connection; its transactions are tracked as in translated
+     * mode, on the routed backend. */
+    private boolean onNativeBackend() {
+        return nativeSession != null && route.permitsDefault();
     }
 
     private boolean authenticate(String username, String presentedPassword) {
@@ -248,6 +268,9 @@ public final class MssqlWireSessionHandler implements Runnable {
                 routingExecutor.endTransaction(false);
             } catch (SQLException ignoredOnSessionTeardown) {
 
+            }
+            if (nativeSession != null) {
+                nativeSession.close();
             }
             lease.close();
         }
@@ -779,21 +802,32 @@ public final class MssqlWireSessionHandler implements Runnable {
         int rowsInserted = 0;
         try {
             try {
-                ensurePhysicalTransaction(insertSql, null);
+                if (!onNativeBackend()) {
+                    ensurePhysicalTransaction(insertSql, null);
+                }
                 for (List<Object> row : bcp.rows()) {
                     Statement statement = route.apply(
                             Statement.of(SourceDialect.SQL_SERVER, insertSql, row, accessContext));
-                    pipeline.execute(statement);
+                    pipeline.execute(pinDualPortTarget(statement));
                     rowsInserted++;
                 }
+            } catch (SQLException | RuntimeException e) {
+                if (onNativeBackend()) {
+                    nativeSession.after(insertSql, com.sayonora.warp.core.NativeBackendSession.Ran.FAILED, e);
+                }
+                throw e;
             } finally {
                 lease.releaseIfIdle();
+            }
+            if (onNativeBackend()) {
+                nativeSession.after(insertSql, com.sayonora.warp.core.NativeBackendSession.Ran.STATEMENT);
             }
         } catch (SQLException e) {
             packets.writeMessage(out, TdsPacketType.TABULAR_RESULT,
                     TdsTokens.errorMessage(SqlStateErrorMapper.SQL_SERVER_DEFAULT,
                             "BCP bulk load into '" + table + "' failed after " + rowsInserted + " row(s): "
                                     + (e.getMessage() == null ? "backend error" : e.getMessage())));
+            closeIfTransactionLost();
             return;
         }
         ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -835,6 +869,24 @@ public final class MssqlWireSessionHandler implements Runnable {
                 // ResultSetMetaData path here), while still getting the query's real column shape back --
                 // exactly what FMTONLY ON is for.
                 sql = "SELECT * FROM (" + fmtOnly.group(1) + ") AS warp_fmtonly_probe WHERE 1 = 0";
+            }
+            try {
+                if (handleNativeTransactionBatch(sql, bindParams)) {
+                    ByteArrayOutputStream body = new ByteArrayOutputStream();
+                    if (viaRpc) {
+                        TdsTokens.writeDoneProc(body, TdsTokens.doneFinalStatus(), 0, 0);
+                    } else {
+                        TdsTokens.writeDone(body, TdsTokens.doneFinalStatus(), 0, 0);
+                    }
+                    packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, body.toByteArray());
+                    return;
+                }
+            } catch (SQLException e) {
+                packets.writeMessage(out, TdsPacketType.TABULAR_RESULT, TdsTokens.errorMessage(
+                        SqlStateErrorMapper.toSqlServerError(e.getSQLState()),
+                        e.getMessage() == null ? "backend error" : e.getMessage()));
+                closeIfTransactionLost();
+                return;
             }
         } else {
             // A T-SQL SET means nothing to the translated backend: drop the settings Warp may ignore, run what
@@ -939,11 +991,7 @@ public final class MssqlWireSessionHandler implements Runnable {
                     // are registered at once (a real bug, found live) -- so that one case pins
                     // targetBackend explicitly to its own reserved dual-port name instead of
                     // relying on the fallback at all.
-                    if (options.mssqlwireNativeViaDualPort()) {
-                        statement = statement.withRouting(statement.workloadClass(),
-                                com.sayonora.warp.core.BackendRegistry.MSSQL_NATIVE_DUAL_PORT_NAME);
-                    }
-                    result = pipeline.execute(statement);
+                    result = executeNative(pinDualPortTarget(statement), sql, calledProcedure);
                 } else {
                     // The connection comes from this session's lease (bound to terminalExecutor): borrowed by
                     // the executor at the moment the statement really needs the backend, kept while the
@@ -1008,6 +1056,59 @@ public final class MssqlWireSessionHandler implements Runnable {
                     : DialectErrorMessages.render(SourceDialect.SQL_SERVER, e.getSQLState(), e.getMessage());
             packets.writeMessage(out, TdsPacketType.TABULAR_RESULT,
                     TdsTokens.errorMessage(nativeError, clientMessage));
+            closeIfTransactionLost();
+        }
+    }
+
+    /** Dual-port mode's native listener names its own backend instead of relying on the router's fallback. */
+    private Statement pinDualPortTarget(Statement statement) {
+        return options.mssqlwireNativeBackend() && options.mssqlwireNativeViaDualPort()
+                ? statement.withRouting(statement.workloadClass(), BackendRegistry.MSSQL_NATIVE_DUAL_PORT_NAME)
+                : statement;
+    }
+
+    /** Native mode: a batch of transaction control and nothing else. On the session's own backend it goes there as
+     * written; a session routed elsewhere has its transaction tracked here, as in translated mode. */
+    private boolean handleNativeTransactionBatch(String sql, List<Object> bindParams) throws SQLException {
+        com.sayonora.warp.core.NativeBackendSession.Ran transaction =
+                bindParams.isEmpty() ? MssqlNativeTransactions.transactionBatch(sql) : null;
+        if (transaction == null) {
+            return false;
+        }
+        if (!onNativeBackend()) {
+            return handleTransactionControl(sql);
+        }
+        if (MssqlNativeTransactions.setsIsolationLevel(sql)) {
+            nativeSession.keepForSession("SET TRANSACTION ISOLATION LEVEL");
+        }
+        nativeSession.runAsWritten(sql, transaction);
+        return true;
+    }
+
+    private ExecutionResult executeNative(Statement statement, String sql, String calledProcedure) throws SQLException {
+        if (!onNativeBackend()) {
+            ensurePhysicalTransaction(sql, calledProcedure);
+            return pipeline.execute(statement);
+        }
+        if (MssqlNativeTransactions.setsIsolationLevel(sql)) {
+            nativeSession.keepForSession("SET TRANSACTION ISOLATION LEVEL");
+        }
+        ExecutionResult result;
+        try {
+            result = pipeline.execute(statement);
+        } catch (SQLException | RuntimeException e) {
+            nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.FAILED, e);
+            throw e;
+        }
+        nativeSession.after(sql, com.sayonora.warp.core.NativeBackendSession.Ran.STATEMENT);
+        return result;
+    }
+
+    /** The backend connection died with the client's transaction on it: carrying on would run the rest of that
+     * transaction in autocommit, so the client's connection goes too, as it would without a proxy. */
+    private void closeIfTransactionLost() throws IOException {
+        if (nativeSession != null && nativeSession.lost()) {
+            activeSocket.close();
         }
     }
 

@@ -1,6 +1,7 @@
 package com.sayonora.warp.xa;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sayonora.warp.testsupport.RealPostgres;
 import com.sayonora.warp.testsupport.WarpProcess;
@@ -86,6 +87,7 @@ class ShardRoutingAndTwoPhaseCommitIntegrationTest {
         warp = WarpProcess.builder()
                 .pgBackend(shardA.host(), shardA.port(), shardA.database(), shardA.username(), shardA.password())
                 .frontend("pgwire", "WARP_PGWIRE_PORT")
+                .frontend("mywire", "WARP_MYWIRE_PORT")
                 .env("WARP_BACKENDS", backends)
                 .env("WARP_TABLE_SHARDS", TABLE_SHARDS)
                 // This dev machine has an unrelated process that can hold the default gRPC port
@@ -100,6 +102,34 @@ class ShardRoutingAndTwoPhaseCommitIntegrationTest {
     private Connection connectPgwire() throws SQLException {
         return DriverManager.getConnection("jdbc:postgresql://localhost:" + warp.port("pgwire") + "/postgres",
                 shardA.username(), shardA.password());
+    }
+
+    private long ordersDirectly(RealPostgres shard) throws SQLException {
+        try (Connection c = DriverManager.getConnection(shard.jdbcUrl(), shard.username(), shard.password());
+                Statement st = c.createStatement(); ResultSet rs = st.executeQuery("SELECT count(*) FROM orders")) {
+            rs.next();
+            return rs.getLong(1);
+        }
+    }
+
+    /**
+     * One INSERT for two shards inside a transaction, the second of which cannot be reached: the row that did reach the
+     * first must not survive a COMMIT. mywire, because unlike pgwire it carries a transaction on after a failed statement.
+     */
+    @Test
+    void aShardedWriteThatOnlyPartlyEnteredATransactionCannotBeCommitted() throws Exception {
+        startShardsAndWarp(java.util.List.of("max_prepared_transactions=10"));
+        shardB.close();
+        shardB = null;
+        try (Connection c = DriverManager.getConnection(
+                "jdbc:mysql://localhost:" + warp.port("mywire") + "/postgres?useSSL=false&allowPublicKeyRetrieval=true",
+                shardA.username(), shardA.password()); Statement st = c.createStatement()) {
+            c.setAutoCommit(false);
+            assertThrows(SQLException.class, () -> st.executeUpdate(
+                    "INSERT INTO orders (id, customer_id, marker) VALUES (1, 100, 'a'), (2, 200, 'b')"));
+            c.commit();
+        }
+        assertEquals(0, ordersDirectly(shardA), "the half that reached the first shard");
     }
 
     private void insertDirectly(RealPostgres shard, int id, int customerId, String marker) throws SQLException {
