@@ -133,11 +133,6 @@ class ThreeOracleBackendsHashShardedByCustomerIdIntegrationTest {
         warp = WarpProcess.builder()
                 .pgBackend(postgres.host(), postgres.port(), postgres.database(), postgres.username(), postgres.password())
                 .frontend("orawire", "WARP_ORAWIRE_PORT")
-                // Four backends are over the Developer-tier cap of three. With no license key and the switch
-                // off, a plain build is unrestricted (License.fromEnv); both are set so the caller's shell
-                // cannot change that.
-                .env("WARP_LICENSE_KEY", "")
-                .env("WARP_ENFORCE_DEVELOPER_TIER", "false")
                 .env("WARP_BACKENDS", backends)
                 .env("WARP_BACKEND_SETS", "oracle-shards=ora1,ora2,ora3")
                 // The set name, not the raw "ora1,ora2,ora3" list -- the whole point of this test

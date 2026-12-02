@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -55,6 +56,12 @@ class LicenseIntegrationTest {
         License license = License.fromKey(null);
         assertEquals(LicenseTier.DEVELOPER, license.tier());
         assertEquals(25, license.maxConnectionsPerInstance());
+    }
+
+    @Test
+    void anEnvironmentWithNoKeyIsDeveloperTier() {
+        assumeTrue(System.getenv("WARP_LICENSE_KEY") == null, "this shell exports a license key");
+        assertEquals(LicenseTier.DEVELOPER, License.fromEnv().tier());
     }
 
     @Test

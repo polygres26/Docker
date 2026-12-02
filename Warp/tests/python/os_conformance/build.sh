@@ -5,4 +5,4 @@ set -e
 SRC="$(cd "$(dirname "$0")/../../.." && pwd)"
 DST="$1"; GOAL="${2:-package}"
 rsync -a --delete --exclude target --exclude node_modules --exclude .git "$SRC/" "$DST/"
-cd "$DST" && mvn -q -o -Dmaven.test.skip=true "$GOAL"
+cd "$DST" && mvn -q -o -DskipTests "$GOAL"

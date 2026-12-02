@@ -395,7 +395,7 @@ def test_self_signed_dev_mode_is_https_but_not_trusted(pg, certs):
 
 def subprocess_warp(pg, env):
     """A Warp process without WarpProcess' plaintext-port readiness probe (used when plaintext is disabled)."""
-    from warp_test_support import JAR_PATH, ADD_OPENS, REPO_ROOT
+    from warp_test_support import REPO_ROOT, warp_command
     import threading
     e = dict(os.environ)
     metrics, grpc = free_port(), free_port()
@@ -407,7 +407,7 @@ def subprocess_warp(pg, env):
               "WARP_CLUSTER_ENABLED": "true", "WARP_CLUSTER_DISCOVERY": "static",
               "WARP_CLUSTER_SEED_NODES": f"127.0.0.1:{first_bindable_cluster_port()}"})
     e.update({k: str(v) for k, v in env.items()})
-    p = subprocess.Popen(["java", *ADD_OPENS, "-jar", JAR_PATH], env=e, cwd=REPO_ROOT, stdout=subprocess.PIPE,
+    p = subprocess.Popen(warp_command(e), env=e, cwd=REPO_ROOT, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
     p._output_lines = []
     threading.Thread(target=lambda: [p._output_lines.append(l) for l in p.stdout], daemon=True).start()

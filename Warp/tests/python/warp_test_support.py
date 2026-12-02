@@ -34,6 +34,25 @@ ADD_OPENS = [
     "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
 ]
 
+# The compiled test classes beside the jar hold the launcher that starts Warp under a throwaway Enterprise license.
+TEST_CLASSES = os.environ.get("WARP_TEST_CLASSES") or os.path.join(os.path.dirname(JAR_PATH), "test-classes")
+TEST_LAUNCHER = "com.sayonora.warp.license.EnterpriseTestLauncher"
+
+
+def warp_command(env, developer_tier=False):
+    """The java command for a Warp under test. Database emulations, and anything past the Developer edition's limits,
+    need an Enterprise license: with a WARP_LICENSE_KEY in env, or developer_tier=True (which drops that key from env),
+    the jar runs as shipped; otherwise it starts through the test-only launcher."""
+    java_bin = os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else "java"
+    if developer_tier:
+        env.pop("WARP_LICENSE_KEY", None)
+    if developer_tier or env.get("WARP_LICENSE_KEY", "").strip():
+        return [java_bin, *ADD_OPENS, "-jar", JAR_PATH]
+    if not os.path.exists(os.path.join(TEST_CLASSES, *TEST_LAUNCHER.split(".")) + ".class"):
+        raise RuntimeError(f"{TEST_LAUNCHER} not found in {TEST_CLASSES} -- run `mvn -DskipTests package` in Warp/, "
+                           "point WARP_TEST_CLASSES at a build's test-classes, or set WARP_LICENSE_KEY")
+    return [java_bin, *ADD_OPENS, "-cp", JAR_PATH + os.pathsep + TEST_CLASSES, TEST_LAUNCHER]
+
 
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -177,7 +196,7 @@ class WarpProcess:
     """A real Warp process (the shaded jar), pointed at a real Postgres backend."""
 
     def __init__(self, postgres: RealPostgres, frontend_env_var: str, frontend_name="frontend",
-                 extra_env=None):
+                 extra_env=None, developer_tier=False):
         if not os.path.exists(JAR_PATH):
             raise RuntimeError(
                 f"{JAR_PATH} not found -- run `mvn -DskipTests package` in Warp/ before these tests")
@@ -233,8 +252,7 @@ class WarpProcess:
         if extra_env:
             env.update({k: str(v) for k, v in extra_env.items()})
 
-        java_bin = os.path.join(os.environ.get("JAVA_HOME", ""), "bin", "java") if os.environ.get("JAVA_HOME") else "java"
-        cmd = [java_bin, *ADD_OPENS, "-jar", JAR_PATH]
+        cmd = warp_command(env, developer_tier)
         self.process = subprocess.Popen(
             cmd, env=env, cwd=REPO_ROOT,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
