@@ -1139,47 +1139,10 @@ public final class RequestLoop {
             r.readUint8();
             r.skip((int) featureBytesLength);
         } else if (piggybackFunctionCode == TtcConstants.FUNC_SET_END_TO_END_ATTR) {
-            // Same scan-first safety net as the FUNC_CLOSE_CURSORS branch above, added for the
-            // same reason: confirmed live that a real non-dblink native-OCI client can send this piggyback
-            // bundled together with others in one packet (immediately after a FUNC_CLOSE_CURSORS
-            // piggyback, immediately before a real FUNC_COMMIT call), a context this field-by-field
-            // parse below was never verified against. Try the scan first since it's already
-            // confirmed correct for that real bundled shape; fall back to the original precise
-            // parse (unchanged, still what a standalone occurrence of this piggyback needs) only if
-            // scanning finds nothing recognizable.
             byte[] rest = r.readRemaining();
-            int boundary = findNextMessageBoundary(rest);
+            int boundary = endToEndAttributesBoundary(rest);
             if (boundary >= 0) {
                 r.skip(-(rest.length - boundary));
-            } else {
-                TtcReader fr = new TtcReader(rest);
-                fr.readUint8();
-                fr.readUint8();
-                fr.readUb4();
-                fr.readUint8();
-                long clientIdentifierLength = fr.readUb4();
-                fr.readUint8();
-                long moduleLength = fr.readUb4();
-                fr.readUint8();
-                long actionLength = fr.readUb4();
-                fr.readUint8();
-                fr.readUb4();
-                fr.readUint8();
-                fr.readUb4();
-                fr.readUint8();
-                long clientInfoLength = fr.readUb4();
-                fr.readUint8();
-                fr.readUb4();
-                fr.readUint8();
-                fr.readUb4();
-                fr.readUint8();
-                long dbopLength = fr.readUb4();
-
-                fr.readRawOrLengthPrefixedBytes((int) clientIdentifierLength);
-                fr.readRawOrLengthPrefixedBytes((int) moduleLength);
-                fr.readRawOrLengthPrefixedBytes((int) actionLength);
-                fr.readRawOrLengthPrefixedBytes((int) clientInfoLength);
-                fr.readRawOrLengthPrefixedBytes((int) dbopLength);
             }
         } else {
             // An unrecognized piggyback function code. Real bug this fixes, found live: this used
@@ -1263,13 +1226,23 @@ public final class RequestLoop {
      * 770 distinct statements hit it, whatever the backend was doing. Ids that happen to spell another known
      * function code (for example 0x030e, FUNC_COMMIT) fail the same way.
      *
-     * <p>So the body is parsed exactly first (pointer, count, ids); if that lands on a recognizable boundary, or
-     * on the end of the packet (a standalone close-cursors call), that is the answer. The scan stays as the fallback
+     * <p>So the body is parsed exactly first (pointer, count, ids); if that lands where a message starts, or on the
+     * end of the packet (a standalone close-cursors call), that is the answer. The scan stays as the fallback
      * for the bundled native-OCI shape whose extra marker bytes the exact parse does not model.
      */
     static int closeCursorsBoundary(byte[] rest) {
         CloseCursors plain = readCloseCursors(rest);
         return plain != null ? plain.end() : findNextMessageBoundary(rest);
+    }
+
+    /**
+     * The same for a set-end-to-end-attributes piggyback. The scan is only for the bundled native-OCI shape (close
+     * cursors, these attributes, Commit in one packet), which the exact parse does not model. It must come second: it
+     * reads the attribute values too, and it does not know every call, so a re-execute went unanswered.
+     */
+    static int endToEndAttributesBoundary(byte[] rest) {
+        int end = PiggybackBody.endToEndAttributesEnd(rest);
+        return end >= 0 ? end : findNextMessageBoundary(rest);
     }
 
     /** @param end where the piggyback's body ends */
@@ -1288,7 +1261,7 @@ public final class RequestLoop {
                     ids[i] = t.readUb4();
                 }
                 int end = t.position();
-                if (end == rest.length || isMessageBoundary(rest, end) || isReexecuteCall(rest, end)) {
+                if (PiggybackBody.messageStartsAt(rest, end)) {
                     return new CloseCursors(ids, end);
                 }
             }
@@ -1296,19 +1269,6 @@ public final class RequestLoop {
             // not the plain shape
         }
         return null;
-    }
-
-    /**
-     * A re-execute right after the piggyback, as ojdbc sends when a statement it keeps is run again; unrecognized, the
-     * call was dropped with the rest of the packet and the client waited for ever. Only for the exact position: these
-     * codes are not among those the boundary scan looks for.
-     */
-    private static boolean isReexecuteCall(byte[] data, int i) {
-        if (i + 1 >= data.length || data[i] != TtcConstants.MSG_TYPE_FUNCTION) {
-            return false;
-        }
-        int code = data[i + 1] & 0xFF;
-        return code == TtcConstants.FUNC_REEXECUTE || code == TtcConstants.FUNC_REEXECUTE_AND_FETCH;
     }
 
     // Function code of the "client banner request" piggyback -- see skipPiggyback's javadoc for

@@ -53,6 +53,13 @@ class CloseCursorsBoundaryTest {
     }
 
     @Test
+    void aCallNoScanKnowsIsFoundRightAfterTheIds() {
+        // captured from ojdbc 23.8: close cursor 1, then Ping (03 93); and the same ahead of the version call (03 3b)
+        assertEquals(5, RequestLoop.closeCursorsBoundary(afterPreamble("11690400 0101010101 03930500")));
+        assertEquals(5, RequestLoop.closeCursorsBoundary(afterPreamble("11690400 0101010101 033b05000102010001010101")));
+    }
+
+    @Test
     void aBundledShapeTheExactParseDoesNotModelStillFallsBackToTheScan() {
         // exact parse stops on marker bytes (00 00 00 00 00), not a boundary; the scan then finds the chained Commit
         byte[] rest = hex("01 01 01 01 02 00 00 00 00 00 03 0e 19 00");
