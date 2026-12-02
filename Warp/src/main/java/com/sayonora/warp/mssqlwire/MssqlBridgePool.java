@@ -31,6 +31,9 @@ import org.slf4j.LoggerFactory;
  * SET} options ({@code SET DATEFORMAT}, {@code SET ANSI_NULLS}, etc.), temp tables ({@code
  * #temp}), and CONTEXT_INFO -- the same disclosed-limitation shape Oracle's/MySQL's own bridge
  * pools already carry, for the same reason (out of scope for this first slice).
+ *
+ * <p>A bridge client's own statements do not run on this pool but through {@link
+ * com.sayonora.warp.core.NativeBackendSession}, which gives a session that leaves such state a connection of its own.
  */
 public final class MssqlBridgePool implements AutoCloseable {
 

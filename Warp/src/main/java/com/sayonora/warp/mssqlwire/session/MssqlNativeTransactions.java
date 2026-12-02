@@ -1,6 +1,7 @@
 package com.sayonora.warp.mssqlwire.session;
 
 import com.sayonora.warp.core.NativeBackendSession;
+import com.sayonora.warp.core.NativeSessionEffects;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -84,5 +85,15 @@ final class MssqlNativeTransactions implements NativeBackendSession.Engine {
     @Override
     public boolean mayChangeState(String sql) {
         return !DATA_ACCESS.matcher(sql).matches() || MIGHT_CONTROL.matcher(sql).find();
+    }
+
+    @Override
+    public NativeSessionEffects.Effect effectOf(String sql) {
+        return NativeSessionEffects.sqlServer(sql);
+    }
+
+    @Override
+    public boolean runsEffectsAsBatch() {
+        return true; // sp_executesql, which a prepared statement runs in, takes SET, USE and #temp tables back with it
     }
 }

@@ -174,6 +174,11 @@ public final class RoutingBackendExecutor implements BackendExecutor {
 
     private volatile SessionCacheContext sessionCache;
 
+    /** Null until a {@link StatementPipeline} has wired one. */
+    SessionCacheContext sessionCache() {
+        return sessionCache;
+    }
+
     public void beginTransaction() {
         // an Oracle front end's cache context holds writes back all the time already, and reads outside a transaction
         // of the client's own are not "inside" one

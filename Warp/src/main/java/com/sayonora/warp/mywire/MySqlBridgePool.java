@@ -38,6 +38,9 @@ import org.slf4j.LoggerFactory;
  * would leak to the next borrower exactly like Oracle Bridge's temp-table gap), and any {@code
  * SET NAMES}/charset state -- a real, disclosed limitation carried over from the same design
  * tradeoff Oracle's Bridge pool already documents.
+ *
+ * <p>A bridge client's own statements do not run on this pool but through {@link
+ * com.sayonora.warp.core.NativeBackendSession}, which gives a session that leaves such state a connection of its own.
  */
 public final class MySqlBridgePool implements AutoCloseable {
 

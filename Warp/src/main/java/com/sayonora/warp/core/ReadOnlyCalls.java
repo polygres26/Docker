@@ -116,9 +116,9 @@ final class ReadOnlyCalls {
 
     private static final Pattern NUMBER = Pattern.compile("\\d+(?:e\\d*)?|0x[0-9a-f]*");
 
-    private enum Type { WORD, QUOTED, LITERAL, SYMBOL }
+    enum Type { WORD, QUOTED, LITERAL, SYMBOL }
 
-    private record Token(Type type, String text) {
+    record Token(Type type, String text) {
         boolean is(String s) {
             return (type == Type.WORD || type == Type.SYMBOL) && text.equals(s);
         }
@@ -291,15 +291,25 @@ final class ReadOnlyCalls {
     /** Words (lower-cased), quoted identifiers, literals and symbols, comments dropped; {@code null} when the text
      * cannot be read with confidence. */
     private static List<Token> tokenize(SourceDialect dialect, String sql) {
+        return tokenize(dialect, sql, false);
+    }
+
+    /** @param readExecutableComments read what MySQL runs inside {@code /*! ... *}{@code /} as part of the statement;
+     *      otherwise a statement holding such a comment cannot be read with confidence */
+    static List<Token> tokenize(SourceDialect dialect, String sql, boolean readExecutableComments) {
         boolean mysql = dialect == SourceDialect.MYSQL;
         List<Token> out = new ArrayList<>();
         int n = sql.length();
         int i = 0;
+        boolean inExecutableComment = false;
         while (i < n) {
             char c = sql.charAt(i);
             char next = i + 1 < n ? sql.charAt(i + 1) : '\0';
             if (Character.isWhitespace(c)) {
                 i++;
+            } else if (inExecutableComment && c == '*' && next == '/') {
+                inExecutableComment = false;
+                i += 2;
             } else if (mysql && c == '#' || c == '-' && next == '-'
                     && (!mysql || i + 2 >= n || Character.isWhitespace(sql.charAt(i + 2)))) {
                 int newline = sql.indexOf('\n', i);
@@ -307,7 +317,15 @@ final class ReadOnlyCalls {
             } else if (c == '/' && next == '*') {
                 // MySQL runs what is inside /*! ... */ and /*M! ... */.
                 if (mysql && (sql.startsWith("!", i + 2) || sql.startsWith("M!", i + 2))) {
-                    return null;
+                    if (!readExecutableComments) {
+                        return null;
+                    }
+                    inExecutableComment = true;
+                    i = sql.indexOf('!', i + 2) + 1;
+                    while (i < n && Character.isDigit(sql.charAt(i))) {
+                        i++; // the server version the contents are for
+                    }
+                    continue;
                 }
                 int end = sql.indexOf("*/", i + 2);
                 if (end < 0) {

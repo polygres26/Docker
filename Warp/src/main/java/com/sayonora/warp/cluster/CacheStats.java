@@ -40,6 +40,8 @@ public final class CacheStats {
     public static final String BYPASS_IN_TRANSACTION = "in_transaction";
     /** The session has an uncommitted write to a table the read touches: it must see its own change. */
     public static final String BYPASS_PENDING_WRITE = "pending_write";
+    /** The session's backend connection carries state of its own (USE, SET, temporary tables, ...). */
+    public static final String BYPASS_SESSION_STATE = "session_state";
 
     public record TableStat(String table, long hits, long misses) {
     }
