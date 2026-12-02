@@ -333,12 +333,13 @@ public final class RoutingBackendExecutor implements BackendExecutor {
     }
 
     private ExecutionResult executeScatterGather(Statement statement) throws SQLException {
-        String head = statement.sqlText().strip();
-        if (head.regionMatches(true, 0, "UPDATE", 0, 6) || head.regionMatches(true, 0, "DELETE", 0, 6)
-                || head.regionMatches(true, 0, "INSERT", 0, 6)) {
+        // The verb, the tables and the joins are read from the text with its comments blanked
+        String code = SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect());
+        String verb = SqlKeywords.leading(code, statement.sourceDialect());
+        if (verb.equals("UPDATE") || verb.equals("DELETE") || verb.equals("INSERT")) {
             return scatterWrite(statement);
         }
-        if (!head.regionMatches(true, 0, "SELECT", 0, 6)) {
+        if (!verb.equals("SELECT")) {
             throw ErrorCatalog.sqlException("ERR_SCATTER_ONLY_SELECT", statement.sqlText());
         }
 
@@ -348,12 +349,12 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         // table shares -- a table declared with its own backend list can be a disjoint subset.
         // Falls straight through, unchanged, to the schema-qualified ShardRule/registry.shardGroup()
         // path below when no table-shard rule matches this statement at all.
-        List<RouterStage.TableShardRule> matchedTableRules = matchedTableShardRules(statement.sqlText());
+        List<RouterStage.TableShardRule> matchedTableRules = matchedTableShardRules(code);
         if (!matchedTableRules.isEmpty()) {
             List<String> tableShardNames = unionOfAllBackends(matchedTableRules);
             checkScope(statement, tableShardNames);
             List<RouterStage.TableShardRule> joinRules =
-                    ShardJoinExecutor.matchedTableShardRules(matchedTableRules, statement.sqlText());
+                    ShardJoinExecutor.matchedTableShardRules(matchedTableRules, code);
             if (!joinRules.isEmpty()) {
                 java.util.Set<String> tableNames = new java.util.LinkedHashSet<>();
                 for (RouterStage.TableShardRule rule : joinRules) {
@@ -379,7 +380,7 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         // matching row pair spans two shards, since it's never found on either shard alone. Checked
         // before the aggregate-merge/plain-append dispatch below, not instead of it -- a query with
         // no JOIN (the overwhelming common case) is completely unaffected.
-        String matchedSchema = ShardJoinExecutor.matchedShardSchema(shardRules, statement.sqlText());
+        String matchedSchema = ShardJoinExecutor.matchedShardSchema(shardRules, code);
         if (matchedSchema != null) {
             return ShardJoinExecutor.execute(registry, shardNames, matchedSchema, statement, statisticsStore, planStore);
         }
@@ -432,10 +433,11 @@ public final class RoutingBackendExecutor implements BackendExecutor {
      */
     private ExecutionResult scatterWrite(Statement statement) throws SQLException {
         RouterStage.TableShardRule rule = null;
-        for (RouterStage.TableShardRule candidate : matchedTableShardRules(statement.sqlText())) {
-            boolean applies = WriteShardKey.analyze(statement.sqlText(), candidate.tableName(), candidate.column(), statement.bindParams())
+        String code = SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect());
+        for (RouterStage.TableShardRule candidate : matchedTableShardRules(code)) {
+            boolean applies = WriteShardKey.analyze(code, candidate.tableName(), candidate.column(), statement.bindParams())
                     instanceof WriteShardKey.NotApplicable ? InsertShardKey.analyze(statement.sqlText(), candidate.tableName(),
-                            candidate.column(), statement.bindParams()) instanceof InsertShardKey.Routed : true;
+                            candidate.column(), statement.bindParams(), statement.sourceDialect()) instanceof InsertShardKey.Routed : true;
             if (applies) {
                 rule = candidate;
             }
@@ -444,7 +446,7 @@ public final class RoutingBackendExecutor implements BackendExecutor {
             throw ErrorCatalog.sqlException("ERR_SCATTER_ONLY_SELECT", statement.sqlText());
         }
         Map<String, Statement> perShard = new LinkedHashMap<>();
-        if (InsertShardKey.analyze(statement.sqlText(), rule.tableName(), rule.column(), statement.bindParams())
+        if (InsertShardKey.analyze(statement.sqlText(), rule.tableName(), rule.column(), statement.bindParams(), statement.sourceDialect())
                 instanceof InsertShardKey.Routed routed) {
             perShard.putAll(splitInsert(statement, rule, routed));
         } else {
@@ -677,10 +679,10 @@ public final class RoutingBackendExecutor implements BackendExecutor {
         // strips those clauses from what's sent to each shard (so every shard returns its full,
         // unsorted/untruncated matching set) and applies them once, centrally, after gathering --
         // see its class doc for why no partial per-shard LIMIT pushdown is attempted here.
-        ScatterGatherOrderLimit.Parsed orderLimit = ScatterGatherOrderLimit.parse(statement.sqlText());
+        ScatterGatherOrderLimit.Parsed orderLimit = ScatterGatherOrderLimit.parse(statement.sqlText(), statement.sourceDialect());
         String coreSql = orderLimit.withoutOrderLimitOffset();
 
-        ScatterGatherAggregateMerge.Plan plan = ScatterGatherAggregateMerge.plan(coreSql);
+        ScatterGatherAggregateMerge.Plan plan = ScatterGatherAggregateMerge.plan(coreSql, statement.sourceDialect());
         ExecutionResult merged;
         if (plan != null) {
             Map<List<Object>, Object[]> accumulators = new LinkedHashMap<>();

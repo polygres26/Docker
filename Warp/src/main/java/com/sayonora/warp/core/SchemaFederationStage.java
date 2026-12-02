@@ -83,8 +83,6 @@ public final class SchemaFederationStage implements PipelineStage {
 
     private static final Logger log = LoggerFactory.getLogger(SchemaFederationStage.class);
 
-    private static final Pattern SELECT_PREFIX = Pattern.compile("^\\s*select\\b", Pattern.CASE_INSENSITIVE);
-
     private final List<RouterStage.SchemaRule> schemaRules;
     private final BackendRegistry backendRegistry;
     private final StatisticsStore statisticsStore;
@@ -144,8 +142,8 @@ public final class SchemaFederationStage implements PipelineStage {
 
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
-        String sql = statement.sqlText();
-        if (!SELECT_PREFIX.matcher(sql).find()) {
+        String sql = SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect());
+        if (!"SELECT".equals(SqlKeywords.leading(sql, statement.sourceDialect()))) {
             return next.proceed(statement);
         }
         // Keyed by schema NAME, not backend name -- a query's own SQL text references the schema
@@ -200,8 +198,8 @@ public final class SchemaFederationStage implements PipelineStage {
      * semi-join pushdown and plan-history capture included when {@code statisticsStore}/{@code
      * planStore} are configured, same as {@link #execute}. */
     public ExecutionResult executeWithMounts(Map<String, BackendMount> mounts, Statement statement) throws SQLException {
-        String sql = stripTrailingSemicolon(statement.sqlText());
-        String originalSql = sql;
+        String sql = stripTrailingSemicolon(SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect()));
+        String originalSql = stripTrailingSemicolon(statement.sqlText());
         Connection calciteConnection = DriverManager.getConnection("jdbc:calcite:caseSensitive=false");
         List<Connection> statsConnections = new ArrayList<>();
         Map<String, Connection> schemaToStatsConnection = new java.util.LinkedHashMap<>();

@@ -144,4 +144,22 @@ class ScatterGatherOrderLimitTest {
         ExecutionResult ascResult = ScatterGatherOrderLimit.applyOrderAndLimit(ascGathered, ascSpec);
         assertNull(ascResult.rows().get(ascResult.rows().size() - 1).get(0), "NULLS LAST is the default for ASC");
     }
+
+    @Test
+    void commentsNeitherHideNorFakeAClause() {
+        ScatterGatherOrderLimit.Parsed hidden = ScatterGatherOrderLimit.parse(
+                "/* order by x */ SELECT /*+ hint */ a FROM t -- don't\nORDER BY a /* , b */ DESC /* x */ LIMIT 3 /*controller='c'*/;");
+        assertEquals("/* order by x */ SELECT /*+ hint */ a FROM t", hidden.withoutOrderLimitOffset());
+        assertEquals(1, hidden.spec().orderBy().size());
+        assertEquals("a", hidden.spec().orderBy().get(0).columnRef());
+        assertTrue(hidden.spec().orderBy().get(0).descending());
+        assertEquals(3, hidden.spec().limit());
+
+        for (String sql : new String[] {"SELECT a FROM t /* ORDER BY a LIMIT 3 */", "SELECT a FROM t -- limit 3"}) {
+            ScatterGatherOrderLimit.Parsed none = ScatterGatherOrderLimit.parse(sql);
+            assertEquals(sql, none.withoutOrderLimitOffset());
+            assertTrue(none.spec().isTrivial());
+        }
+        assertEquals(2, ScatterGatherOrderLimit.parse("SELECT a FROM t LIMIT 2 # it's", SourceDialect.MYSQL).spec().limit());
+    }
 }
