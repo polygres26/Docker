@@ -15,9 +15,19 @@ class DialectErrorMessagesTest {
 
     @Test
     void undefinedTableGetsOracleNativeWording() {
-        assertEquals("ORA-00942: table or view does not exist",
+        // Oracle 23 names the table in ORA-00942, and a native OCI client renders its own message
+        // around that identifier, so it has to be carried (see errors/oracle_en.properties).
+        assertEquals("ORA-00942: table or view \"nonexistent_table\" does not exist",
                 DialectErrorMessages.render(SourceDialect.ORACLE, "42P01",
                         "relation \"nonexistent_table\" does not exist"));
+    }
+
+    @Test
+    void dropOfAMissingTableGetsTheSameOracleWording() {
+        // DROP TABLE words SQLSTATE 42P01 as "table", not "relation".
+        assertEquals("ORA-00942: table or view \"nonexistent_table\" does not exist",
+                DialectErrorMessages.render(SourceDialect.ORACLE, "42P01",
+                        "table \"nonexistent_table\" does not exist"));
     }
 
     @Test

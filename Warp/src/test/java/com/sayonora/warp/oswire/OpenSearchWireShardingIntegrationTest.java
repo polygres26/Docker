@@ -13,7 +13,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -182,8 +184,15 @@ class OpenSearchWireShardingIntegrationTest {
                     + region + "\",\"price\":" + i + "}");
         }
 
+        // Without a bucket whose documents sit on both shards there would be nothing to merge.
+        Set<String> onShard1 = docIdsOnShard(shard1, "tdoc");
+        Set<String> onShard2 = docIdsOnShard(shard2, "tdoc");
+        assertTrue(hasEastDoc(onShard1) && hasEastDoc(onShard2), "region east must have documents on both shards");
+
+        // category.keyword, not category: "terms-test" is indexed as the two tokens "terms" and
+        // "test" in the analyzed text field, so a term query on it matches nothing, as in OpenSearch.
         JsonObject result = send("POST", "/products/_search",
-                "{\"query\":{\"term\":{\"category\":\"terms-test\"}},\"size\":0,"
+                "{\"query\":{\"term\":{\"category.keyword\":\"terms-test\"}},\"size\":0,"
                         + "\"aggs\":{\"byRegion\":{\"terms\":{\"field\":\"region.keyword\",\"size\":10}}}}");
 
         JsonObject aggs = result.getAsJsonObject("aggregations");
@@ -193,11 +202,16 @@ class OpenSearchWireShardingIntegrationTest {
 
         assertEquals(2, buckets.size(), "exactly 2 distinct regions, merged into 2 buckets total -- "
                 + "not up to 2-per-shard (4) if the same region appeared unmerged on both shards");
-        long totalDocs = 0;
+        Map<String, Long> counts = new HashMap<>();
         for (var b : buckets) {
-            totalDocs += b.getAsJsonObject().get("doc_count").getAsLong();
+            counts.put(b.getAsJsonObject().get("key").getAsString(), b.getAsJsonObject().get("doc_count").getAsLong());
         }
-        assertEquals(10, totalDocs, "every document across both shards must be counted");
+        assertEquals(Map.of("east", 5L, "west", 5L), counts, "every document across both shards must be counted");
+    }
+
+    /** The seeding above puts the even-numbered {@code tdoc} ids in region east. */
+    private static boolean hasEastDoc(Set<String> docIds) {
+        return docIds.stream().anyMatch(id -> Integer.parseInt(id.substring("tdoc".length())) % 2 == 0);
     }
 
     @Test

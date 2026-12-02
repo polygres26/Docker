@@ -18,12 +18,27 @@ import org.junit.jupiter.api.Test;
 class DialectTranslationsTest {
 
     @Test
+    void oracleNumberInDdlIsRewrittenToNumeric() {
+        assertEquals("CREATE TABLE t (id NUMERIC PRIMARY KEY)", DialectTranslations.translate(
+                "CREATE TABLE t (id NUMBER PRIMARY KEY)", SourceDialect.ORACLE, SourceDialect.POSTGRES));
+    }
+
+    @Test
     void oracleSpecificTypeInDdlIsNotSilentlyPassedThroughUnchanged() {
+        // ROWID has no DDL rule; the NUMBER beside it does, and a partly translated statement must
+        // not count as translated.
         String result = DialectTranslations.translate(
-                "CREATE TABLE t (id NUMBER PRIMARY KEY)", SourceDialect.ORACLE, SourceDialect.POSTGRES);
-        assertNull(result, "NUMBER is not valid Postgres syntax and no rule rewrites it -- "
-                + "this must return null so DialectTranslationStage's LLM fallback actually runs, "
-                + "not silently hand back unchanged, invalid-on-Postgres SQL");
+                "CREATE TABLE t (id NUMBER PRIMARY KEY, source ROWID)", SourceDialect.ORACLE, SourceDialect.POSTGRES);
+        assertNull(result, "no rule rewrites ROWID -- this must return null so "
+                + "DialectTranslationStage's LLM fallback actually runs, not hand back SQL that "
+                + "is invalid on Postgres");
+    }
+
+    @Test
+    void oracleNumberOutsideDdlGoesToTheFallback() {
+        // The type rules apply to CREATE/ALTER TABLE only.
+        assertNull(DialectTranslations.translate(
+                "SELECT CAST(x AS NUMBER) FROM t", SourceDialect.ORACLE, SourceDialect.POSTGRES));
     }
 
     @Test
