@@ -3184,6 +3184,15 @@ Notes:
   only `SET ROWCOUNT n` or `SET FMTONLY ON` is still acknowledged and has no effect on later batches (JDBC
   `setMaxRows` sends the former), and ignoring `DATEFORMAT`, `LANGUAGE`, `ANSI_NULLS` or an isolation level can change
   what later statements mean. Bridge and Relay modes send `SET` to the real SQL Server.
+* **MySQL `SET` when Warp translates** (mywire). Warp applies `autocommit`, a `time_zone` given as a literal or a bound
+  value, and `SET ... TRANSACTION ISOLATION LEVEL`, wherever they stand among the assignments of a statement, and
+  acknowledges and ignores every other setting. Turning `autocommit` on commits the open transaction only if it was off,
+  as in MySQL. A query that begins with `SET` may hold only `SET` statements (Connector/J with
+  `allowMultiQueries=true` can send several, and all are applied). With anything else in it, with or without a
+  semicolon, or with `SET STATEMENT ... FOR`, the whole query is refused with error 1064 and nothing runs; an
+  `autocommit` value other than `0`, `1`, `ON`, `OFF`, `TRUE`, `FALSE` or `DEFAULT` (a user variable, for instance) is
+  refused with error 1231. Ignored settings include `SET @variable`, so a later use of the variable does not see it.
+  Bridge and Relay modes send `SET` to the real MySQL.
 * **Functions that write, on orawire** (`WARP_ORAWIRE_HOLD_FUNCTION_WRITES`, default `false`). The Oracle JDBC thin
   driver sends the same bytes for a query whether the client's autocommit is on or off, so Warp cannot tell which the
   client wants. By default a `SELECT` that is the first statement of a transaction runs in autocommit, so what its
