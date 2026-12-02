@@ -742,11 +742,12 @@ public final class PgWireSessionHandler implements Runnable {
     }
 
     private static String commandTag(String sql, int updateCount) {
-        String verb = com.sayonora.warp.core.SqlKeywords.leading(sql, SourceDialect.POSTGRES);
+        String verb = com.sayonora.warp.core.SqlKeywords.verb(sql, SourceDialect.POSTGRES);
         return switch (verb) {
             case "INSERT" -> "INSERT 0 " + updateCount;
             case "UPDATE" -> "UPDATE " + updateCount;
             case "DELETE" -> "DELETE " + updateCount;
+            case "MERGE" -> "MERGE " + updateCount;
             default -> verb;
         };
     }
