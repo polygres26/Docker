@@ -2638,6 +2638,20 @@ upstream as the one shared service account above — this is what lets a migrate
 "transparently" with its own real credentials while queries still run through the pool's shared
 identity.
 
+**Transactions in orawire Bridge mode.** The client is told a `COMMIT` succeeded — its commit call, an
+execute with autocommit on, or a `COMMIT` statement — only if Oracle committed. A refused one (for
+example `ORA-02091` from a deferred constraint) reaches the client with Oracle's error, whatever
+`WARP_DUAL_EXEC_REQUIRE_BOTH` says; that setting concerns shadow backends only. Tested with the Oracle
+JDBC thin driver against a real Oracle Database Free 23.26 (`OracleBridgeCommitFailureIntegrationTest`)
+and, without an Oracle container, against a stand-in backend (`OrawireCommitFailureTest`). Two known
+differences from a direct Oracle connection remain: while the transaction has no savepoint, a statement
+that fails rolls back the **whole** transaction (Oracle undoes only that statement), and a later
+`COMMIT` succeeds without the earlier work; and a failed rollback call is only logged and reported as
+success.
+Related, in Emulate mode: a `pg_oracle` builtin call (`ShimBuiltinCatalog`) ignores the execute's commit
+flag, so with autocommit on the Postgres session stays in a transaction until a later statement ends it
+(none of the allowlisted builtins writes a table).
+
 | Mode | Firewall / QoS / audit | Connection pooling | Dialect translation |
 |---|---|---|---|
 | Relay (`native`) | No — bypasses the shared pipeline entirely (§8.1.1) | No — 1 dedicated raw socket per client session | No — raw byte relay, no SQL parsing at all |
