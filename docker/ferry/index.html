@@ -261,12 +261,12 @@
             <tr><td>Failed-row retry / DLQ</td><td class="yes">✓</td></tr>
             <tr><td>Data validation / reconciliation</td><td class="yes">✓</td></tr>
             <tr><td>Cutover-readiness check</td><td class="yes">✓</td></tr>
-            <tr><td>Automatic cutover at the right time</td><td class="yes">✓</td></tr>
+            <tr><td>Automatic cutover at the right time</td><td class="yes">✓ (Java API)</td></tr>
             <tr><td>Migration progress monitoring</td><td class="yes">✓</td></tr>
             <tr><td>Bandwidth / workload throttling</td><td class="yes">✓ configurable</td></tr>
             <tr><td>Source production protection</td><td class="yes">✓ (default cap, tunable)</td></tr>
             <tr><td>Multiple migrations concurrently</td><td class="yes">✓</td></tr>
-            <tr><td>HA migration workers</td><td class="yes">✓</td></tr>
+            <tr><td>HA migration workers</td><td class="yes">✓ (Java API)</td></tr>
             <tr><td>Encryption / external secret managers</td><td class="yes">✓ (opt-in)</td></tr>
             <tr><td>Audit logging</td><td class="yes">✓</td></tr>
             <tr><td>RBAC (second, read-only account)</td><td class="yes">✓ (opt-in)</td></tr>
@@ -282,7 +282,10 @@
         AWS Secrets Manager, Azure Key Vault, GCP Secret Manager) are opt-in via
         <code>SAYONORA_ENCRYPTION_KEY</code> or a secret reference. The second, read-only account
         (<code>SAYONORA_VIEWER_USER</code> / <code>SAYONORA_VIEWER_PASSWORD</code>) and SSO
-        bearer-token login (<code>SAYONORA_SSO_JWT_SECRET</code>) are opt-in too.
+        bearer-token login (<code>SAYONORA_SSO_JWT_SECRET</code>) are opt-in too. HA migration workers and
+        automatic cutover are Java APIs (<code>DistributedCoordinator</code>,
+        <code>AutomaticCutoverScheduler</code>): you start them from your own code, not from Ferry's console
+        or a command-line tool.
       </p>
 
       <figure class="embedFigure">
@@ -295,10 +298,10 @@
     </section>
 
     <footer>
-      Source for both tools is private; this is the public documentation and image surface.
+      The source is public under the MIT license at <a href="https://github.com/polygres26/Docker">github.com/polygres26/Docker</a>.
       Full setup reference: <a href="/README.md">README.md</a> and
       <a href="/warp/README.md">warp/</a> / <a href="/ferry/README.md">ferry/</a>
-      in this repo.
+      on this site.
     </footer>
   </main>
 
