@@ -260,6 +260,16 @@ public final class WarpCluster {
         return ignite.getOrCreateCache(new CacheConfiguration<String, T>(name).setCacheMode(CacheMode.REPLICATED));
     }
 
+    /** As {@link #getOrCreateReplicatedCache}, but a write returns only once every node has it: for a record another
+     * node must be able to rely on the moment it is made, and that is rarely written. */
+    public <T> IgniteCache<String, T> getOrCreateRegistryCache(String name) {
+        if (ignite == null) {
+            throw new IllegalStateException("cluster is disabled — WARP_CLUSTER_ENABLED not set");
+        }
+        return ignite.getOrCreateCache(new CacheConfiguration<String, T>(name).setCacheMode(CacheMode.REPLICATED)
+                .setWriteSynchronizationMode(org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC));
+    }
+
     // WARP_CLUSTER_CACHE_BACKUPS: how many backup copies Ignite keeps of each cache entry,
     // in addition to the primary -- 1 (the prior hardcoded default) means every entry survives
     // exactly one node/AZ loss; raise it for a larger multi-AZ deployment that wants to survive

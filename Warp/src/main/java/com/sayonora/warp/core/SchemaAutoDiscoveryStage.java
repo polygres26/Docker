@@ -5,7 +5,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,7 +31,6 @@ import org.slf4j.LoggerFactory;
 public final class SchemaAutoDiscoveryStage implements PipelineStage {
 
     private static final Logger log = LoggerFactory.getLogger(SchemaAutoDiscoveryStage.class);
-    private static final Pattern SELECT_PREFIX = Pattern.compile("^\\s*select\\b", Pattern.CASE_INSENSITIVE);
 
     private final BackendRegistry backendRegistry;
     // null in the one-off stage overCatalog builds, whose caller discovered the catalog itself
@@ -135,8 +133,9 @@ public final class SchemaAutoDiscoveryStage implements PipelineStage {
 
     @Override
     public ExecutionResult handle(Statement statement, PipelineChain next) throws SQLException {
-        String sql = statement.sqlText();
-        if (selectOnly && !SELECT_PREFIX.matcher(sql).find()) {
+        // read and rewritten with the comments blanked; a statement that is not federated goes on as written
+        String sql = SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect());
+        if (selectOnly && !"SELECT".equals(SqlKeywords.leading(sql, statement.sourceDialect()))) {
             return next.proceed(statement);
         }
         BackendScope scope = statement.backendScope();

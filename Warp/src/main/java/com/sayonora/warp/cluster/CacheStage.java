@@ -35,14 +35,14 @@ public final class CacheStage implements ExternalCallAware {
 
     private static final Logger log = LoggerFactory.getLogger(CacheStage.class);
 
-    // The table a write statement names, with the optional quotes real drivers and ORMs put around it.
-    // Used to recognise writes to a row-cached table (dynamowire/mongowire shapes) and for labels; which
-    // cached tables a statement affects is decided by mention (see mentionedTables), not by this.
+    // The table a write statement names first, with the optional quotes real drivers and ORMs put around it.
+    // Used for the session's read-your-writes check and for labels; which cached tables a statement affects
+    // is decided by mention (see mentionedTables, and planSharedRows for the shared rows), not by this.
     private static final Pattern WRITE_TARGET = Pattern.compile(
             "^\\s*(?:insert\\s+(?:ignore\\s+)?into|update(?:\\s+only)?|delete\\s+from|merge\\s+into|replace\\s+into"
                     + "|upsert\\s+into|create\\s+table(?:\\s+if\\s+not\\s+exists)?|alter\\s+table(?:\\s+only)?"
                     + "|drop\\s+table(?:\\s+if\\s+exists)?|truncate(?:\\s+table)?)\\s+"
-                    + "\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?",
+                    + "(\"?[A-Za-z_][\\w$]*\"?)(?:\\.(\"?[A-Za-z_][\\w$]*\"?))?",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern FROM_TARGET = Pattern.compile(
             "\\bfrom\\s+\"?([A-Za-z_][\\w$]*)\"?(?:\\.\"?([A-Za-z_][\\w$]*)\"?)?", Pattern.CASE_INSENSITIVE);
@@ -82,16 +82,17 @@ public final class CacheStage implements ExternalCallAware {
     //
     // Unlike dynamowire's physical names (always a bare lowercase identifier), PostgresDocumentStore
     // ALWAYS double-quotes both the schema and the table ("db"."collection", case-preserving) --
-    // see its own qualifiedTable()/quoteIdent() -- so each identifier part here must accept an
-    // optional pair of double quotes, unlike the dynamowire patterns' bare-identifier-only groups.
-    private static final String MONGO_IDENT = "\"?([A-Za-z_][\\w$]*)\"?";
+    // see its own qualifiedTable()/quoteIdent() -- so each identifier part here may be quoted, and the
+    // group keeps the quotes: CacheSql#identifier needs them to tell "userProfiles" from userProfiles.
+    private static final String MONGO_IDENT = "(\"[A-Za-z_][\\w$]*\"|[A-Za-z_][\\w$]*)";
     private static final Pattern MONGO_ROW_LOOKUP = Pattern.compile(
             "^\\s*select\\s+doc\\s+from\\s+" + MONGO_IDENT + "\\." + MONGO_IDENT
                     + "\\s+where\\s+id\\s*=\\s*\\?\\s*;?\\s*$",
             Pattern.CASE_INSENSITIVE);
+    // The schema is optional on the write side: a session with a search_path leaves it out.
     private static final Pattern MONGO_ROW_WRITE = Pattern.compile(
-            "^\\s*(?:update\\s+" + MONGO_IDENT + "\\." + MONGO_IDENT + "\\s+set\\s+.+?"
-                    + "|delete\\s+from\\s+" + MONGO_IDENT + "\\." + MONGO_IDENT + ")"
+            "^\\s*(?:update\\s+(?:only\\s+)?(?:" + MONGO_IDENT + "\\.)?" + MONGO_IDENT + "\\s+set\\s+.+?"
+                    + "|delete\\s+from\\s+(?:only\\s+)?(?:" + MONGO_IDENT + "\\.)?" + MONGO_IDENT + ")"
                     + "\\s+where\\s+id\\s*=\\s*\\?\\s*;?\\s*$",
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
@@ -162,15 +163,12 @@ public final class CacheStage implements ExternalCallAware {
     // hit" timing row unrecorded, same as before this feature existed.
     private volatile com.sayonora.warp.core.SqlMetricsCollector sqlMetrics;
 
-    // All nullable, and all set post-construction by Main once RowCache and each protocol's own
-    // table-lookup exist (Main builds CacheStage before either) -- exactly the same
-    // set-after-the-fact pattern sqlMetrics above already uses. rowCache being null disables the
-    // SQL-side row-cache fast path entirely; rowTableLookup/mongoTableLookup being null just
-    // means THAT protocol's table shape is never recognized -- either, both, or neither can be
-    // wired independently (e.g. dynamowire's row cache enabled, mongowire's disabled).
+    // Both nullable, and set post-construction by Main (which builds CacheStage before either exists) --
+    // the same set-after-the-fact pattern sqlMetrics above uses. rowCache being null disables the
+    // SQL-side row-cache fast path entirely. Which tables are mongowire's the row cache knows itself;
+    // rowTableLookup being null means dynamowire's table shape is never recognized.
     private volatile RowCache rowCache;
     private volatile RowTableLookup rowTableLookup;
-    private volatile java.util.function.Predicate<String> mongoTableLookup;
 
     // The generic (any-backend, any-table, any-PK-column-name) point-lookup/point-write cache --
     // see PrimaryKeyCatalog's own javadoc for scope and the "first backend wins" simplification.
@@ -521,8 +519,8 @@ public final class CacheStage implements ExternalCallAware {
         this.sqlMetrics = sqlMetrics;
     }
 
-    /** Called once from {@code Main} right after RowCache is constructed -- shared by both
-     * protocols' own table-lookup setters below. */
+    /** Called once from {@code Main} right after RowCache is constructed: with it SQL reads of mongowire collections
+     * and dynamowire tables share rows, and SQL writes remove them. */
     public void setRowCache(RowCache rowCache) {
         this.rowCache = rowCache;
     }
@@ -531,13 +529,6 @@ public final class CacheStage implements ExternalCallAware {
      * SQL-side half of the shared cross-protocol row cache for dynamowire-backed tables. */
     public void setDynamoRowTableLookup(RowTableLookup rowTableLookup) {
         this.rowTableLookup = rowTableLookup;
-    }
-
-    /** As {@link #setDynamoRowTableLookup}, for mongowire-backed tables -- a simple predicate
-     * (not {@link RowTableLookup}) since a Mongo document's key is always just {@code _id}, no
-     * sort-key equivalent to report. */
-    public void setMongoRowTableLookup(java.util.function.Predicate<String> mongoTableLookup) {
-        this.mongoTableLookup = mongoTableLookup;
     }
 
     /** @return {@code null} if {@code sql} isn't the exact single-table/primary-key-equality
@@ -584,13 +575,14 @@ public final class CacheStage implements ExternalCallAware {
             }
         }
 
-        if (mongoTableLookup != null) {
-            Matcher m = MONGO_ROW_LOOKUP.matcher(sql);
-            if (m.matches()) {
-                String table = normalizeTable(m.group(1) + "." + m.group(2));
-                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    return lookupOrExecuteAndCache(RowCache.key(table, String.valueOf(binds.get(0)), null), "doc", statement, next, lookupOnly);
-                }
+        // Which tables are mongowire collections is something the row cache itself knows, for the whole cluster.
+        Matcher m = MONGO_ROW_LOOKUP.matcher(sql);
+        if (m.matches()) {
+            String database = CacheSql.identifier(m.group(1));
+            String collection = CacheSql.identifier(m.group(2));
+            if (rowCache.isDocumentTable(RowCache.documentTable(database, collection)) && binds != null && !binds.isEmpty()) {
+                String key = RowCache.documentKey(database, collection, String.valueOf(binds.get(0)));
+                return lookupOrExecuteAndCache(key, "doc", statement, next, lookupOnly);
             }
         }
 
@@ -706,12 +698,13 @@ public final class CacheStage implements ExternalCallAware {
     }
 
     /** One row of one table on one backend, as of the table's current generation. Deliberately free of
-     * user, tenant and SQL text: a point write only knows the row, and must reach every variant. */
+     * user, tenant, SQL text and schema: a point write only knows the row, and must reach every variant, whether it
+     * or the read left the schema to the search_path. */
     private String pkRowKey(Statement statement, String table, List<String> pkColumns, List<Integer> localPositions,
             List<Object> whereLocalBinds) {
         StringBuilder sb = new StringBuilder("pk2|").append(generations.pkKey(bareTableName(table)))
                 .append('|').append(statement.targetBackend()).append('|').append(backendIdentity(statement))
-                .append('|').append(table);
+                .append('|').append(bareTableName(table));
         for (int i = 0; i < pkColumns.size(); i++) {
             sb.append('|').append(pkColumns.get(i)).append('=').append(whereLocalBinds.get(localPositions.get(i)));
         }
@@ -858,7 +851,7 @@ public final class CacheStage implements ExternalCallAware {
                 known.add(tp.bare());
             }
             for (String table : plan.tables) {
-                if (known.contains(table) || plan.rowCacheTables.contains(table)) {
+                if (known.contains(table) || plan.rowCached.contains(table)) {
                     cached++;
                 } else {
                     log.warn("warp_invalidate named '{}', which Warp does not cache (see WARP_CACHE_TABLES)", table);
@@ -881,12 +874,30 @@ public final class CacheStage implements ExternalCallAware {
             String bare = bareTableName(normalized);
             plan.tables.add(bare);
             plan.pkPrecise.remove(bare);
-            int dot = normalized.indexOf('.');
-            String rows = rowCache == null ? null : rowCacheKeyFor(dot > 0 ? normalized.substring(0, dot) : null, bare);
-            if (rows != null) {
-                plan.rowCacheTables.add(rows);
+            List<String> rows = declaredRowTables(normalized);
+            if (!rows.isEmpty()) {
+                plan.rowCacheTables.addAll(rows);
+                plan.rowCached.add(bare);
             }
         }
+    }
+
+    /**
+     * The shared-row tables a declared name stands for. Such a name carries no reliable case, and without a schema it
+     * stands for the collection of that name in every database.
+     */
+    private List<String> declaredRowTables(String normalized) {
+        RowCache rows = this.rowCache;
+        if (rows == null) {
+            return List.of();
+        }
+        int dot = normalized.indexOf('.');
+        if (dot > 0) {
+            String key = rowCacheKeyFor(normalized.substring(0, dot), normalized.substring(dot + 1));
+            return key == null ? List.of() : List.of(key);
+        }
+        String dynamo = rowCacheKeyFor(null, normalized);
+        return dynamo != null ? List.of(dynamo) : rows.documentTablesNamed(normalized);
     }
 
     private ExecutionResult handleWrite(Statement statement, PipelineChain next, Writes writes) throws SQLException {
@@ -926,6 +937,8 @@ public final class CacheStage implements ExternalCallAware {
         final Set<String> tables = new LinkedHashSet<>();
         /** Every table the statement names, cached or not, for the session's read-your-writes check. */
         final Set<String> touched = new LinkedHashSet<>();
+        /** The tables among {@link #tables} that a declaration found shared rows for. */
+        final Set<String> rowCached = new HashSet<>();
         /** Tables whose primary-key tier is handled by removing exact rows ({@link #pkRowKeys}) instead of bumping. */
         final Set<String> pkPrecise = new HashSet<>();
         final List<String> pkRowKeys = new ArrayList<>();
@@ -973,101 +986,131 @@ public final class CacheStage implements ExternalCallAware {
             return plan;
         }
         String sql = statement.sqlText();
+        // Comments and literals out, names as written; null when the text cannot be read that way.
+        String code = CacheSql.code(sql, CacheSql.backslashEscapes(statement.sourceDialect()));
+        // Only such a text, and only one statement of it, can be trusted to change just the row its WHERE names.
+        String single = code != null && CacheSql.isSingleStatement(code) ? code : null;
         plan.tables.addAll(mentionedTables(sql));
-        String target = extractWriteTarget(sql);
+        String target = extractWriteTarget(code == null ? sql : code);
         if (target != null) {
             plan.touched.add(bareTableName(normalizeTable(target)));
         }
-        PkPointWrite pk = genericPointWrite(statement);
+        PkPointWrite pk = single == null ? null : genericPointWrite(statement, single);
         if (pk != null) {
             plan.pkRowKeys.add(pk.rowKey());
             plan.pkPrecise.add(pk.table());
             plan.tables.add(pk.table());
         }
-        RowWrite row = rowCacheWrite(statement, target);
-        if (row != null) {
-            if (row.exactKey() != null) {
-                plan.rowCacheKeys.add(row.exactKey());
-            }
-            if (row.tableToClear() != null) {
-                plan.rowCacheTables.add(row.tableToClear());
-            }
-        }
+        planSharedRows(plan, statement, single, code == null ? sql : code);
         addDeclared(plan, writes.declared());
         plan.touched.addAll(plan.tables);
         return plan;
     }
 
-    /** The table of a write that a cached row of dynamowire/mongowire could belong to, and the one exact row if the WHERE names it. */
-    private record RowWrite(String exactKey, String tableToClear) {
+    /**
+     * What a write means for the rows dynamowire and mongowire share with SQL. An UPDATE/DELETE whose WHERE clause
+     * pins every key column of such a table removes just that row. Any other write clears the rows of every such table
+     * it may have written -- narrowing only ever happens when the row is certain.
+     *
+     * @param single the statement without comments and literals if it is one readable statement, else {@code null}
+     * @param text the same however many statements there are, or the raw text if it cannot be read
+     */
+    private void planSharedRows(WritePlan plan, Statement statement, String single, String text) {
+        RowCache rows = this.rowCache;
+        if (rows == null) {
+            return;
+        }
+        if (single != null && planExactRow(plan, rows, single, statement.bindParams())) {
+            return;
+        }
+        for (CacheSql.TableName name : CacheSql.tableNames(text)) {
+            List<String> written = new ArrayList<>();
+            if (dynamoHasSortKey(name.table()) != null) {
+                written.add(name.table());
+            } else if (name.schema() != null) {
+                String table = RowCache.documentTable(name.schema(), name.table());
+                if (rows.isDocumentTable(table)) {
+                    written.add(table);
+                }
+            } else {
+                written.addAll(documentTablesSpelled(rows, name.table()));
+            }
+            if (!written.isEmpty()) {
+                plan.rowCacheTables.addAll(written);
+                plan.touched.add(normalizeTable(name.table()));
+            }
+        }
     }
 
-    /**
-     * As {@link #invalidate}'s old point-write shortcut, for the shared row cache: an UPDATE/DELETE whose
-     * WHERE clause pins every key column of a row-cacheable table removes just that row. Any other write
-     * to such a table clears the whole table's rows -- narrowing only ever happens when the row is certain.
-     */
-    private RowWrite rowCacheWrite(Statement statement, String writeTarget) {
-        if (rowCache == null) {
-            return null;
+    /** @return whether {@code single} is a point write of one shared row, which is then in the plan */
+    private boolean planExactRow(WritePlan plan, RowCache rows, String single, List<Object> binds) {
+        if (binds == null) {
+            return false;
         }
-        String sql = statement.sqlText();
-        List<Object> binds = statement.bindParams();
+        Matcher dynamo = ROW_WRITE.matcher(single);
+        if (dynamo.matches()) {
+            String table = bareTableName(normalizeTable(dynamo.group(1) != null ? dynamo.group(1) : dynamo.group(2)));
+            Boolean hasSk = dynamoHasSortKey(table);
+            boolean suppliedSk = dynamo.group(3) != null;
+            int needed = suppliedSk ? 2 : 1;
+            // Table has a sort key but this write only pinned the partition key (or vice versa) -- can't safely
+            // name one exact row, so hasSk must agree with what the WHERE clause actually supplied.
+            if (hasSk != null && hasSk == suppliedSk && binds.size() >= needed) {
+                // pk_value = ? [AND sk_value = ?] is pinned at the very end of the matched SQL by ROW_WRITE's own
+                // anchor ($), so its bind(s) are always the LAST one or two elements of bindParams -- NOT
+                // necessarily index 0/1. An UPDATE's own SET clause can (and typically does) bind earlier values
+                // first, e.g. "UPDATE t SET item = ? WHERE pk_value = ?" has bindParams = [newItemJson, pk].
+                String pk = String.valueOf(binds.get(binds.size() - needed));
+                String sk = suppliedSk ? String.valueOf(binds.get(binds.size() - 1)) : null;
+                plan.rowCacheKeys.add(RowCache.key(table, pk, sk));
+                plan.touched.add(table);
+                return true;
+            }
+        }
+        Matcher mongo = MONGO_ROW_WRITE.matcher(single);
+        if (mongo.matches() && !binds.isEmpty()) {
+            int first = mongo.group(2) != null ? 1 : 3;
+            String database = mongo.group(first) == null ? null : CacheSql.identifier(mongo.group(first));
+            String collection = CacheSql.identifier(mongo.group(first + 1));
+            List<String> written;
+            if (database == null) {
+                written = documentTablesSpelled(rows, collection);
+            } else {
+                String table = RowCache.documentTable(database, collection);
+                written = rows.isDocumentTable(table) ? List.of(table) : List.of();
+            }
+            if (!written.isEmpty()) {
+                String id = String.valueOf(binds.get(binds.size() - 1));
+                for (String table : written) {
+                    plan.rowCacheKeys.add(RowCache.key(table, id, null));
+                }
+                plan.touched.add(normalizeTable(collection));
+                return true;
+            }
+        }
+        return false;
+    }
 
-        if (rowTableLookup != null) {
-            Matcher m = ROW_WRITE.matcher(sql);
-            if (m.matches()) {
-                String table = normalizeTable(m.group(1) != null ? m.group(1) : m.group(2));
-                Boolean hasSk = rowTableLookup.hasSortKey(table);
-                boolean suppliedSk = m.group(3) != null;
-                // Table has a sort key but this write only pinned the partition key (or vice
-                // versa, which the regex shouldn't even let happen) -- can't safely name one
-                // exact row, so hasSk must agree with what the WHERE clause actually supplied.
-                if (hasSk != null && hasSk == suppliedSk) {
-                    int needed = suppliedSk ? 2 : 1;
-                    if (binds != null && binds.size() >= needed) {
-                        // pk_value = ? [AND sk_value = ?] is pinned at the very end of the matched
-                        // SQL by ROW_WRITE's own anchor ($), so its bind(s) are always the LAST
-                        // one or two elements of bindParams -- NOT necessarily index 0/1. An
-                        // UPDATE's own SET clause can (and typically does) bind earlier values
-                        // first, e.g. "UPDATE t SET item = ? WHERE pk_value = ?" has bindParams =
-                        // [newItemJson, pk], not [pk, ...].
-                        String pk = String.valueOf(binds.get(binds.size() - needed));
-                        String sk = suppliedSk ? String.valueOf(binds.get(binds.size() - 1)) : null;
-                        return new RowWrite(RowCache.key(table, pk, sk), null);
-                    }
-                }
-            }
-        }
-        if (mongoTableLookup != null) {
-            Matcher m = MONGO_ROW_WRITE.matcher(sql);
-            if (m.matches()) {
-                String table = normalizeTable(m.group(1) != null ? m.group(1) + "." + m.group(2) : m.group(3) + "." + m.group(4));
-                if (mongoTableLookup.test(table) && binds != null && !binds.isEmpty()) {
-                    return new RowWrite(RowCache.key(table, String.valueOf(binds.get(binds.size() - 1)), null), null);
-                }
-            }
-        }
-        if (writeTarget != null) {
-            String table = normalizeTable(writeTarget);
-            boolean dynamo = rowTableLookup != null && rowTableLookup.hasSortKey(table) != null;
-            boolean mongo = mongoTableLookup != null && mongoTableLookup.test(table);
-            if (dynamo || mongo) {
-                return new RowWrite(null, table);
-            }
-        }
-        return null;
+    /** @return {@code null} when {@code physicalTable} is not a dynamowire table */
+    private Boolean dynamoHasSortKey(String physicalTable) {
+        RowTableLookup lookup = this.rowTableLookup;
+        return lookup == null ? null : lookup.hasSortKey(physicalTable);
+    }
+
+    /** The collections an unqualified, resolved table name can mean: that exact name, in any database (the search_path is not known here). */
+    private static List<String> documentTablesSpelled(RowCache rows, String collection) {
+        return rows.documentTablesNamed(collection).stream().filter(t -> t.endsWith("." + collection)).toList();
     }
 
     private record PkPointWrite(String table, String rowKey) {
     }
 
     /** As the row-cache shortcut above, for the generic PK tier: an UPDATE/DELETE by exact primary key removes that one row. */
-    private PkPointWrite genericPointWrite(Statement statement) {
+    private PkPointWrite genericPointWrite(Statement statement, String single) {
         if (primaryKeysByTable.isEmpty()) {
             return null;
         }
-        Matcher m = GENERIC_WRITE.matcher(statement.sqlText());
+        Matcher m = GENERIC_WRITE.matcher(single);
         if (!m.matches()) {
             return null;
         }
@@ -1098,8 +1141,23 @@ public final class CacheStage implements ExternalCallAware {
     }
 
     // ------------------------------------------------------------------------------------------
-    // invalidation entry points (also used by the admin API and the change-feed listener)
+    // invalidation entry points (also used by the store protocols, the admin API and the change-feed listener)
     // ------------------------------------------------------------------------------------------
+
+    /**
+     * A store protocol (mongowire, dynamowire) committed a write to {@code table} without going through the pipeline:
+     * the SQL results and primary-key rows cached over it go, as after a SQL write that names it. The shared rows are
+     * the protocol's own to remove.
+     */
+    public void storeWrote(String table) {
+        Set<String> cached = mentionedTables(table);
+        if (cached.isEmpty()) {
+            return;
+        }
+        WritePlan plan = new WritePlan();
+        plan.tables.addAll(cached);
+        plan.apply("write through a store protocol");
+    }
 
     /**
      * Invalidates every cached result and primary-key row of one table, wherever the change came from.
@@ -1159,27 +1217,27 @@ public final class CacheStage implements ExternalCallAware {
 
     /**
      * The {@link RowCache} physical-table key prefix for a Postgres {@code (schema, table)} pair,
-     * as decided by the two protocol lookups this stage already holds -- or {@code null} when
-     * neither protocol claims the table (no row-cache entries can exist for it, so a listener has
-     * nothing to invalidate there). dynamowire keys by the BARE {@code dynamo_item_*} name (see
-     * {@code OperationHandlers#cacheKeyFor}); mongowire keys by {@code db.collection} as
-     * {@code MongoCommandDispatcher} spells it -- case-preserved -- while this stage's own SQL-side
-     * fast path lower-cases the same pair, so the mongowire case returns the case-preserved
-     * spelling and the caller is expected to also try {@link #normalizeTable}'s lower-cased form.
+     * as decided by dynamowire's table lookup and the row cache's own record of mongowire's
+     * collections -- or {@code null} when neither claims the table (no row-cache entries can exist
+     * for it, so a listener has nothing to invalidate there). dynamowire keys by the BARE
+     * {@code dynamo_item_*} name (see {@code OperationHandlers#cacheKeyFor}); mongowire keys by
+     * {@link RowCache#documentTable}, which is the pair as given. A pair that matches a collection
+     * only ignoring case is claimed too, since declared names arrive in lower case;
+     * {@link RowCache#invalidateTable} ignores case to match.
      */
     public String rowCacheKeyFor(String schema, String table) {
         if (table == null) {
             return null;
         }
-        RowTableLookup dynamo = this.rowTableLookup;
-        if (dynamo != null && dynamo.hasSortKey(normalizeTable(table)) != null) {
+        if (dynamoHasSortKey(normalizeTable(table)) != null) {
             return normalizeTable(table);
         }
-        java.util.function.Predicate<String> mongo = this.mongoTableLookup;
-        if (mongo != null && schema != null && mongo.test(normalizeTable(schema + "." + table))) {
-            return schema + "." + table;
+        RowCache rows = this.rowCache;
+        if (rows == null || schema == null) {
+            return null;
         }
-        return null;
+        String document = RowCache.documentTable(schema, table);
+        return rows.documentTablesNamed(table).stream().anyMatch(document::equalsIgnoreCase) ? document : null;
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1249,18 +1307,20 @@ public final class CacheStage implements ExternalCallAware {
         return dot > 0 ? normalizedTable.substring(dot + 1) : normalizedTable;
     }
 
-    /** Lower-cases an identifier the same way every index/row-cache key in this stage does --
-     * public so a caller of {@link #rowCacheKeyFor} can derive the SQL-side spelling too. */
+    /** Lower-cases a table name the way the result and primary-key tiers index it, and as dynamowire names
+     * its tables. Not for mongowire's rows, whose keys keep case ({@link RowCache#documentTable}). */
     public static String normalizeTable(String table) {
         return table.toLowerCase(java.util.Locale.ROOT);
     }
 
+    /** The table a write names, as written minus its quotes. */
     static String extractWriteTarget(String sql) {
         Matcher m = WRITE_TARGET.matcher(sql);
         if (!m.find()) {
             return null;
         }
-        return m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
+        String name = m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
+        return name.replace("\"", "");
     }
 
     static String extractFromTarget(String sql) {

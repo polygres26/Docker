@@ -1,5 +1,6 @@
 package com.sayonora.warp.mongowire;
 
+import com.sayonora.warp.cluster.RowCache;
 import com.sayonora.warp.core.BackendRegistry;
 import com.sayonora.warp.core.BackendTarget;
 import com.sayonora.warp.core.ShardingStrategy;
@@ -14,6 +15,7 @@ import java.util.NoSuchElementException;
 import java.util.Spliterator;
 import java.util.Spliterators;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import org.bson.BsonArray;
@@ -58,10 +60,18 @@ final class PostgresDocumentStore {
     private static final ConcurrentHashMap<String, CachedMeta> META = new ConcurrentHashMap<>();
     private volatile List<String> lastLoggedShardGroup = null;
 
-    private static final java.util.Set<String> knownPhysicalTables = ConcurrentHashMap.newKeySet();
+    // Told the table (RowCache.documentTable) of every collection any store in this process changes, so that what SQL
+    // has cached over it goes too. Process-wide because a store is built per client session.
+    private static volatile Consumer<String> sqlCacheListener;
+    // The document rows SQL reads of a collection are served from; null when that cache is off.
+    private volatile RowCache rowCache;
 
-    static boolean isKnownPhysicalTable(String physicalTableLower) {
-        return knownPhysicalTables.contains(physicalTableLower);
+    static void setSqlCacheListener(Consumer<String> listener) {
+        sqlCacheListener = listener;
+    }
+
+    void cacheRowsIn(RowCache rows) {
+        this.rowCache = rows;
     }
 
     interface ConnectionSupplier {
@@ -437,7 +447,7 @@ final class PostgresDocumentStore {
                 throw e;
             }
         }
-        knownPhysicalTables.add((db + "." + coll).toLowerCase(java.util.Locale.ROOT));
+        register(db, coll);
         invalidateMeta(db, coll);
         return created;
     }
@@ -459,8 +469,8 @@ final class PostgresDocumentStore {
                 break;
             }
         }
-        knownPhysicalTables.add((db + "." + coll).toLowerCase(java.util.Locale.ROOT));
         if (allEnsured) {
+            register(db, coll);
             return;
         }
         createCollection(db, coll, new BsonDocument());
@@ -562,6 +572,15 @@ final class PostgresDocumentStore {
 
     boolean dropCollection(String db, String coll) throws SQLException {
         validateDb(db);
+        try {
+            return dropTables(db, coll);
+        } finally {
+            // Also after a failure: some shards may have dropped theirs.
+            collectionChanged(db, coll);
+        }
+    }
+
+    private boolean dropTables(String db, String coll) throws SQLException {
         boolean existed = false;
         for (Shard s : shards()) {
             try (Connection conn = s.open()) {
@@ -596,6 +615,18 @@ final class PostgresDocumentStore {
 
     boolean dropDatabase(String db) throws SQLException {
         validateDb(db);
+        List<String> collections = listCollections(db);
+        try {
+            return dropSchemas(db);
+        } finally {
+            best(db, rows -> rows.invalidateDatabase(db));
+            for (String coll : collections) {
+                tellSqlCaches(db, coll);
+            }
+        }
+    }
+
+    private boolean dropSchemas(String db) throws SQLException {
         boolean existed = false;
         for (Shard s : shards()) {
             try (Connection conn = s.open()) {
@@ -614,13 +645,22 @@ final class PostgresDocumentStore {
         }
         ENSURED.keySet().removeIf(k -> k.contains("|" + db + "."));
         META.keySet().removeIf(k -> k.contains("|" + db + "."));
-        knownPhysicalTables.removeIf(t -> t.startsWith(db.toLowerCase(java.util.Locale.ROOT) + "."));
         return existed;
     }
 
     void renameCollection(String db, String from, String to, boolean dropTarget) throws SQLException {
         validateDb(db);
         validateColl(to);
+        register(db, to);
+        try {
+            renameTables(db, from, to, dropTarget);
+        } finally {
+            collectionChanged(db, from);
+            collectionChanged(db, to);
+        }
+    }
+
+    private void renameTables(String db, String from, String to, boolean dropTarget) throws SQLException {
         for (Shard s : shards()) {
             try (Connection conn = s.open()) {
                 conn.setAutoCommit(false);
@@ -645,7 +685,6 @@ final class PostgresDocumentStore {
         }
         invalidateMeta(db, from);
         invalidateMeta(db, to);
-        knownPhysicalTables.add((db + "." + to).toLowerCase(java.util.Locale.ROOT));
     }
 
     private static String literal(String s) {
@@ -896,6 +935,8 @@ final class PostgresDocumentStore {
                     ps.setObject(2, jsonb(json));
                     ps.setBytes(3, bson);
                     ps.executeUpdate();
+                    // No row to remove: a lookup that found nothing was never cached as a row.
+                    tellSqlCaches(db, coll);
                     return;
                 } catch (SQLException e) {
                     if ("42P01".equals(e.getSQLState()) || "3F000".equals(e.getSQLState())) {
@@ -971,6 +1012,7 @@ final class PostgresDocumentStore {
             releaseClaims(db, newClaims);
             return false;
         }
+        documentChanged(db, coll, id);
         if (keysChanged) {
             // drop old claims that the new document no longer holds
             List<Claim> stale = new ArrayList<>();
@@ -997,18 +1039,67 @@ final class PostgresDocumentStore {
             ps.setString(1, id);
             removed = ps.executeUpdate() > 0;
         }
-        if (removed && !meta.uniques.isEmpty()) {
-            releaseDocKeys(db, coll, meta, doc);
+        if (removed) {
+            documentChanged(db, coll, id);
+            if (!meta.uniques.isEmpty()) {
+                releaseDocKeys(db, coll, meta, doc);
+            }
         }
         return removed;
     }
 
     /** Deletes every document (used by $out/$merge replacement and TTL sweeps do targeted deletes instead). */
     void truncate(String db, String coll) throws SQLException {
-        for (Shard s : shards()) {
-            try (Connection conn = s.open(); var st = conn.createStatement()) {
-                st.execute("DELETE FROM " + qualified(db, coll));
-                st.execute("DELETE FROM " + qualified(db, UNIQUE_KEYS) + " WHERE coll = " + literal(coll));
+        try {
+            for (Shard s : shards()) {
+                try (Connection conn = s.open(); var st = conn.createStatement()) {
+                    st.execute("DELETE FROM " + qualified(db, coll));
+                    st.execute("DELETE FROM " + qualified(db, UNIQUE_KEYS) + " WHERE coll = " + literal(coll));
+                }
+            }
+        } finally {
+            collectionChanged(db, coll);
+        }
+    }
+
+    // ------------------------------------------------------------------ what SQL has cached
+
+    /** Makes the collection known to SQL, on every node, as one whose rows may be shared. Called before it is written. */
+    private void register(String db, String coll) {
+        best(db + "." + coll, rows -> rows.addDocumentTable(db, coll));
+    }
+
+    /** One document was replaced or deleted. */
+    private void documentChanged(String db, String coll, String idKey) {
+        best(db + "." + coll, rows -> rows.invalidate(RowCache.documentKey(db, coll, idKey)));
+        tellSqlCaches(db, coll);
+    }
+
+    /** Any document of the collection may have changed. */
+    private void collectionChanged(String db, String coll) {
+        best(db + "." + coll, rows -> rows.invalidateTable(RowCache.documentTable(db, coll)));
+        tellSqlCaches(db, coll);
+    }
+
+    // Best effort: the write is already committed, so failing the command now would only mislead the client.
+    private void best(String what, Consumer<RowCache> action) {
+        RowCache rows = rowCache;
+        if (rows != null) {
+            try {
+                action.accept(rows);
+            } catch (RuntimeException e) {
+                log.warn("mongowire: row cache not updated for {}, SQL may read it stale until the entry expires", what, e);
+            }
+        }
+    }
+
+    private static void tellSqlCaches(String db, String coll) {
+        Consumer<String> listener = sqlCacheListener;
+        if (listener != null) {
+            try {
+                listener.accept(RowCache.documentTable(db, coll));
+            } catch (RuntimeException e) {
+                log.warn("mongowire: SQL result cache not invalidated for {}.{}, it may be stale until the entry expires", db, coll, e);
             }
         }
     }

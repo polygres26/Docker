@@ -483,8 +483,12 @@ public final class RouterStage implements PipelineStage {
     }
 
     private String resolveBackend(Statement statement) throws SQLException {
+        // Every rule below that reads the text reads it with the comments blanked: what a comment says is not the verb, a table, a
+        // predicate or a bind placeholder.
+        String sql = SqlKeywords.blankComments(statement.sqlText(), statement.sourceDialect());
+        boolean select = "SELECT".equals(SqlKeywords.leading(sql, statement.sourceDialect()));
         for (SchemaRule rule : schemaRules) {
-            if (rule.schemaPattern().matcher(statement.sqlText()).find()) {
+            if (rule.schemaPattern().matcher(sql).find()) {
                 log.debug("router: schema rule matched -> backend={}", rule.backendName());
                 return rule.backendName();
             }
@@ -518,13 +522,13 @@ public final class RouterStage implements PipelineStage {
         // bindParams() is empty, since a client can mix bind params for some columns with literals
         // for others in the same statement.
         for (ValueShardColumnRule rule : valueShardColumnRules) {
-            String literal = ValueShardLiteralMatcher.findLiteralValue(statement.sqlText(), rule.columnName());
+            String literal = ValueShardLiteralMatcher.findLiteralValue(sql, rule.columnName());
             // An operator names THIS rule type by column, not bind index, precisely to avoid having
             // to know a client's bind ordinal up front -- which means it should work for a
             // prepared-statement client too, not only the literal-sending one the class javadoc
             // originally called out. See findBindValue's own javadoc for the real gap this closes.
             String value = literal != null ? literal
-                    : ValueShardLiteralMatcher.findBindValue(statement.sqlText(), rule.columnName(), statement.bindParams());
+                    : ValueShardLiteralMatcher.findBindValue(sql, rule.columnName(), statement.bindParams());
             if (value != null) {
                 String backend = rule.strategy().resolve(value);
                 if (backend != null) {
@@ -543,13 +547,14 @@ public final class RouterStage implements PipelineStage {
         // this specific table from its own TableShardRule (ShardingStrategy#allBackends), not
         // necessarily the same set every other table shares.
         for (TableShardRule rule : tableShardRules) {
-            if (!rule.tablePattern().matcher(statement.sqlText()).find()) {
+            if (!rule.tablePattern().matcher(sql).find()) {
                 continue;
             }
             // An INSERT carries its shard key in the VALUES list, not in a predicate, so the predicate matcher below never sees it and the
             // statement used to fall through to the default backend: the row landed on a node that is not (or not only) a shard and no
             // keyed read ever found it again. Route it by its key, or refuse it with the reason.
-            InsertShardKey.Result insert = InsertShardKey.analyze(statement.sqlText(), rule.tableName(), rule.column(), statement.bindParams());
+            InsertShardKey.Result insert = InsertShardKey.analyze(statement.sqlText(), rule.tableName(), rule.column(), statement.bindParams(),
+                    statement.sourceDialect());
             if (insert instanceof InsertShardKey.Routed routed) {
                 rule = admitWrite(rule, routed.keyValues());
                 java.util.Set<String> owners = new java.util.LinkedHashSet<>();
@@ -577,9 +582,9 @@ public final class RouterStage implements PipelineStage {
             }
             // UPDATE / DELETE: a plain conjunction with key = value goes to the one shard that owns it; anything that cannot be proven to
             // touch one shard runs on all of them (RoutingBackendExecutor#executeScatterGather); assigning the key itself is refused.
-            WriteShardKey.Result write = WriteShardKey.analyze(statement.sqlText(), rule.tableName(), rule.column(), statement.bindParams());
+            WriteShardKey.Result write = WriteShardKey.analyze(sql, rule.tableName(), rule.column(), statement.bindParams());
             if (!(write instanceof WriteShardKey.NotApplicable)) {
-                refuseCrossShardWriteReads(statement.sqlText(), rule);
+                refuseCrossShardWriteReads(sql, rule);
             }
             if (write instanceof WriteShardKey.Keyed keyed) {
                 rule = admitWrite(rule, java.util.List.of(keyed.keyValue()));
@@ -596,14 +601,14 @@ public final class RouterStage implements PipelineStage {
             if (write instanceof WriteShardKey.KeyChange change) {
                 throw ErrorCatalog.sqlException("ERR_SHARD_KEY_UPDATE", rule.tableName(), change.column());
             }
-            String literal = ValueShardLiteralMatcher.findLiteralValue(statement.sqlText(), rule.column());
+            String literal = ValueShardLiteralMatcher.findLiteralValue(sql, rule.column());
             // Real prepared-statement traffic (JDBC PreparedStatement, psycopg2 parameterized
             // queries, any ORM) sends the shard key as a bind parameter, not a literal -- see
             // findBindValue's own javadoc for the gap this closes. Tried only when no literal
             // matched, so a client that DOES inline the value keeps taking the (marginally
             // cheaper, no bind-list scan) literal path unchanged.
             String shardValue = literal != null ? literal
-                    : ValueShardLiteralMatcher.findBindValue(statement.sqlText(), rule.column(), statement.bindParams());
+                    : ValueShardLiteralMatcher.findBindValue(sql, rule.column(), statement.bindParams());
             if (shardValue != null) {
                 String backend = rule.strategy().resolve(shardValue);
                 if (backend != null) {
@@ -612,7 +617,7 @@ public final class RouterStage implements PipelineStage {
                     return backend;
                 }
             }
-            if (statement.sqlText().strip().regionMatches(true, 0, "SELECT", 0, 6)) {
+            if (select) {
                 if (rule.strategy() instanceof ShardingStrategy.SlotStrategy) {
                     ADMISSIONS.get().add(ReshardGate.INSTANCE.admitScatterRead(rule.tableName()));
                 }
@@ -621,9 +626,9 @@ public final class RouterStage implements PipelineStage {
                 return RoutingBackendExecutor.SCATTER_ALL;
             }
         }
-        if (statement.sqlText().strip().regionMatches(true, 0, "SELECT", 0, 6)) {
+        if (select) {
             for (ShardRule rule : shardRules) {
-                if (rule.schemaPattern().matcher(statement.sqlText()).find()) {
+                if (rule.schemaPattern().matcher(sql).find()) {
                     log.debug("router: shard rule matched -> scatter-gather");
                     return RoutingBackendExecutor.SCATTER_ALL;
                 }

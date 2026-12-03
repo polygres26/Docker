@@ -63,12 +63,20 @@ final class ScatterGatherAggregateMerge {
      * inside an aggregate, or a function call this class doesn't know how to merge.
      */
     static Plan plan(String sql) throws SQLException {
-        String trimmed = sql.strip();
-        Integer fromIndex = findTopLevelFrom(trimmed);
-        if (fromIndex == null) {
+        return plan(sql, SourceDialect.POSTGRES);
+    }
+
+    /** {@link #plan(String)} for SQL written in {@code dialect}, which decides what in it is a comment. */
+    static Plan plan(String sql, SourceDialect dialect) throws SQLException {
+        // Read with the comments blanked; positions in code are positions in sql
+        String code = SqlKeywords.blankComments(sql, dialect);
+        int selectAt = code.length() - code.stripLeading().length();
+        Integer fromOffset = findTopLevelFrom(code.substring(selectAt));
+        if (fromOffset == null) {
             return null;
         }
-        String selectListText = trimmed.substring(6, fromIndex).strip(); // after "SELECT"
+        int fromIndex = selectAt + fromOffset;
+        String selectListText = code.substring(selectAt + 6, fromIndex).strip(); // after "SELECT"
         if (selectListText.toUpperCase(Locale.ROOT).startsWith("DISTINCT ")) {
             return null; // SELECT DISTINCT ... isn't a shape this class attempts to merge
         }
@@ -134,14 +142,20 @@ final class ScatterGatherAggregateMerge {
             return null; // pure passthrough -- the existing append path is already correct
         }
 
-        String tail = trimmed.substring(fromIndex);
+        String tail = sql.substring(fromIndex).stripTrailing();
         Integer limit = null;
-        Matcher limitMatch = LIMIT_CLAUSE.matcher(tail);
+        String codeTail = code.substring(fromIndex);
+        Matcher limitMatch = LIMIT_CLAUSE.matcher(codeTail);
         if (limitMatch.find()) {
             limit = Integer.parseInt(limitMatch.group(1));
-            tail = tail.substring(0, limitMatch.start()).stripTrailing();
+            tail = sql.substring(fromIndex, fromIndex + codeTail.substring(0, limitMatch.start()).stripTrailing().length());
         }
-        String rewritten = "SELECT " + rewrittenSelectList + " " + tail;
+        // everything ahead of the select list as written: leading comments, SELECT itself, an optimizer hint
+        int listAt = selectAt + 6;
+        while (Character.isWhitespace(code.charAt(listAt))) {
+            listAt++;
+        }
+        String rewritten = sql.substring(0, listAt).stripLeading() + rewrittenSelectList + " " + tail;
         return new Plan(rewritten, List.copyOf(planned), limit);
     }
 

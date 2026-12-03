@@ -20,13 +20,13 @@ final class TtlSweeper implements AutoCloseable {
     private static final int BATCH = 1000;
 
     private final PgItemStore store;
-    private final com.sayonora.warp.cluster.RowCache cache;
+    private final OperationHandlers handlers;
     private final long intervalMs;
     private ScheduledExecutorService executor;
 
-    TtlSweeper(PgItemStore store, com.sayonora.warp.cluster.RowCache cache, long intervalMs) {
+    TtlSweeper(PgItemStore store, OperationHandlers handlers, long intervalMs) {
         this.store = store;
-        this.cache = cache;
+        this.handlers = handlers;
         this.intervalMs = intervalMs;
     }
 
@@ -69,12 +69,7 @@ final class TtlSweeper implements AutoCloseable {
             while (true) {
                 List<String[]> deleted = store.sweepExpired(t, now, BATCH);
                 total += deleted.size();
-                if (cache != null) {
-                    String pg = store.tableToPgName(t.tableName());
-                    for (String[] d : deleted) {
-                        cache.invalidate(com.sayonora.warp.cluster.RowCache.key(pg, d[0], t.hasSortKey() ? d[1] : null));
-                    }
-                }
+                handlers.expired(t, deleted);
                 if (deleted.size() < BATCH) break;
             }
         }
