@@ -1,8 +1,9 @@
 # Sayonora — Docker
 
 Public packaging and documentation for the Sayonora project's two tools: **Ferry**
-(migration assessment) and **Warp** (protocol gateway). Their source repos are private; this
-repo is the public surface — prebuilt images, architecture, and how to run them.
+(migration assessment) and **Warp** (protocol gateway). Their source is public, under the MIT license, at the top of this
+repository; this folder is the website and packaging side — prebuilt images, architecture, and how
+to run them.
 
 ## What's here
 
@@ -66,12 +67,10 @@ running against these published images directly, no source checkout required. Se
 
 ## Image packaging reference
 
-`warp/` and `Ferry/` in this repo hold the actual `Dockerfile`s and `docker-compose.yml`s
-these images are built from, plus their own module-specific docs (build stages, configuration,
-data persistence). They won't build standalone from this repo alone — the Dockerfiles `COPY` from
-`Warp/` and `Ferry/` (formerly `advisor/`), which live in Sayonora's private source repos — they're
-included here for transparency into exactly how each image is put together, not as a
-build-it-yourself path.
+`warp/` and `ferry/` in this folder hold the `Dockerfile`s and `docker-compose.yml`s for these
+images, plus their own module-specific docs (build stages, configuration, data persistence). The
+Dockerfiles `COPY` from the `Warp/` and `Ferry/` folders at the top of this repository, so build
+them with the repository root as the build context.
 
 ## License
 
