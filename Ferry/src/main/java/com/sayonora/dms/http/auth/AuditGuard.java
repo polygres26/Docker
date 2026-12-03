@@ -13,9 +13,6 @@ import jakarta.servlet.http.HttpServletResponse;
  * successful ones. Applied at {@code DmsHttpServer}'s own route-table level to the two genuinely
  * mutating route groups (saved connections, migration jobs) rather than threading an
  * {@link AuditLogStore} reference through every route class individually.
- *
- * <p>A real no-op on the free/Developer tier -- see {@link AuditLogStore#record}'s own javadoc;
- * this class doesn't duplicate that check, it just always calls through.
  */
 public final class AuditGuard {
 

@@ -36,7 +36,7 @@ public final class WarpGrpcServer {
         this.connectionGate = connectionGate;
         NettyServerBuilder builder = NettyServerBuilder.forPort(options.grpcPort())
                 .addService(new QueryServiceImpl(options, sharedStages, backendRegistry))
-                .intercept(new ConnectionLimitInterceptor())
+                .intercept(new ActiveCallInterceptor())
                 .intercept(new AclInterceptor(connectionGate.acl()));
         applyTune(builder);
         if (connectionGate.ppv2Enabled()) {
@@ -68,7 +68,7 @@ public final class WarpGrpcServer {
         NettyServerBuilder builder = NettyServerBuilder.forPort(options.grpcTlsPort())
                 .protocolNegotiator(com.sayonora.warp.tls.NettyTls.grpc(provider))
                 .addService(new QueryServiceImpl(options, sharedStages, backendRegistry))
-                .intercept(new ConnectionLimitInterceptor())
+                .intercept(new ActiveCallInterceptor())
                 .intercept(new AclInterceptor(connectionGate.acl()));
         tlsServer = builder.build();
         tlsServer.start();

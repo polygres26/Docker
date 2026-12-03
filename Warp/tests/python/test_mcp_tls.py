@@ -359,7 +359,7 @@ def test_bad_keystore_password_and_bad_path_log_a_clear_error_and_keep_plaintext
             ({"WARP_MCP_TLS_KEYSTORE": certs["p12"], "WARP_MCP_TLS_KEYSTORE_PASSWORD": "wrong"}, "wrong keystore password"),
             ({"WARP_MCP_TLS_CERT": "/nonexistent/fullchain.pem", "WARP_MCP_TLS_KEY": "/nonexistent/privkey.pem"},
              "/nonexistent/fullchain.pem")):
-        own_pg = RealPostgres()  # own config database: the Developer license caps live instances per database
+        own_pg = RealPostgres()  # own config database, apart from the shared one
         proc = start_warp(own_pg, {**env, "WARP_MCP_HTTPS_PORT": str(free_port())}, "mcp-badtls")
         try:
             # Warp started (WarpProcess waited for the plaintext MCP port) and says why HTTPS is off

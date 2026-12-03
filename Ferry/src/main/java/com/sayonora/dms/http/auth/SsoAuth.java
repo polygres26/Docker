@@ -1,6 +1,5 @@
 package com.sayonora.dms.http.auth;
 
-import com.sayonora.dms.core.DmsLicensing;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -23,12 +22,6 @@ import org.slf4j.LoggerFactory;
  * login flow is RS256; a full JWKS-based RS256 client is the natural next step if a specific
  * customer's IdP requires it, not built here. This is explicit in the class's own name and this
  * javadoc, not silently implied to be more than it is.
- *
- * <p>Enterprise-only, refuse-to-construct (see {@link DmsLicensing#requireEnterpriseForSso()}) --
- * unlike the viewer-account RBAC gate in {@link AdminAuth}, which degrades rather than throws,
- * SSO is an explicit alternate login path a caller opts into (constructing this class at all), so
- * refusing outright at that point is the right response, the same reasoning {@code
- * DistributedCoordinator} and {@code CutoverReadinessChecker} are built around.
  */
 public final class SsoAuth {
 
@@ -41,10 +34,8 @@ public final class SsoAuth {
      * @param secret the shared HS256 signing secret, raw bytes (not base64) -- typically {@code
      *     System.getenv("SAYONORA_SSO_JWT_SECRET").getBytes(StandardCharsets.UTF_8)}
      * @param expectedIssuer the required {@code iss} claim, or {@code null} to skip that check
-     * @throws IllegalStateException if the current process isn't Enterprise-licensed
      */
     public SsoAuth(byte[] secret, String expectedIssuer) {
-        DmsLicensing.requireEnterpriseForSso();
         if (secret == null || secret.length == 0) {
             throw new IllegalArgumentException("SSO signing secret must not be empty");
         }

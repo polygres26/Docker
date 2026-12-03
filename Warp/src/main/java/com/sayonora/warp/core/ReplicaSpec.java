@@ -7,8 +7,8 @@ import java.util.Locale;
 /**
  * One read replica attached to a primary backend: its JDBC URL and the largest replication lag
  * (seconds) at which Warp may still send it reads. Replicas are NOT separate {@code WARP_BACKENDS}
- * entries -- they hang off their primary, reuse its user/password, and so never consume a
- * Developer-tier backend slot or show up as routable backends in their own right.
+ * entries -- they hang off their primary, reuse its user/password, and never show up as routable
+ * backends in their own right.
  *
  * <p>Wire format (the optional 5th {@code |}-field of a {@code WARP_BACKENDS} entry):
  * {@code url[~maxLagSeconds][^url[~maxLagSeconds]...]}, e.g.

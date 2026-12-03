@@ -105,7 +105,7 @@ class TlsProtoWarp:
     """One Warp process with every gRPC / raw-TCP frontend listening (plaintext port each) and its TLS twin."""
 
     def __init__(self, _shared_pg, env, stores=TLSPROTO_STORES):
-        # its own Postgres: the Developer license counts live Warp instances per config database (cap 3)
+        # its own Postgres, so these instances stay out of the other tests' cluster
         self.pg = pg = RealPostgres()
         ports = isolated_ports("WARP_PGWIRE_PORT")
         self.tls_ports = {v: free_port() for v in TLSPROTO_TLS_PORT_VARS}

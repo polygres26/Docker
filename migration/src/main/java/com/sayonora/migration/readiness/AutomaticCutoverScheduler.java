@@ -1,6 +1,5 @@
 package com.sayonora.migration.readiness;
 
-import com.sayonora.migration.core.MigrationLicensing;
 import com.sayonora.migration.verify.VerificationResult;
 import java.sql.SQLException;
 import java.util.concurrent.Executors;
@@ -13,9 +12,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * "Automatic cutover at the right time" -- the Enterprise-only automation layered ON TOP OF
- * {@link CutoverReadinessChecker} (see {@code MigrationLicensing}'s own javadoc on why these are
- * two separate gates, not one): rather than an operator running {@code CutoverReadinessCli} by
+ * "Automatic cutover at the right time" -- automation layered ON TOP OF {@link
+ * CutoverReadinessChecker}: rather than an operator running {@code CutoverReadinessCli} by
  * hand every so often and deciding when to act, this polls readiness on a fixed interval and
  * fires the caller-supplied cutover action itself, unattended, the FIRST time every gate turns
  * green -- then stops polling. Firing more than once (e.g. on a transient flap back to NOT READY
@@ -59,12 +57,9 @@ public final class AutomaticCutoverScheduler implements AutoCloseable {
      * @param onCutover the caller's own cutover action, invoked exactly once, on this scheduler's
      *     background polling thread, the first time {@link CutoverReadinessReport#ready()} is
      *     {@code true}
-     * @throws IllegalStateException if the current process isn't Enterprise-licensed -- see
-     *     {@link MigrationLicensing#requireEnterpriseForAutomaticCutover()}
      */
     public AutomaticCutoverScheduler(CutoverReadinessChecker checker, String sourceKey, boolean hasLiveChangeFeed,
             long maxLagSeconds, Supplier<VerificationResult> verificationSupplier, Runnable onCutover) {
-        MigrationLicensing.requireEnterpriseForAutomaticCutover();
         this.checker = checker;
         this.sourceKey = sourceKey;
         this.hasLiveChangeFeed = hasLiveChangeFeed;

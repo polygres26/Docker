@@ -15,11 +15,6 @@ cd tests/python
 pytest -v
 ```
 
-A Warp with no `WARP_LICENSE_KEY` is the Developer edition, which refuses database emulations and caps backends,
-connections and instances. So that these tests can exercise everything, the harness starts the jar through a test-only
-launcher from `target/test-classes` under a throwaway Enterprise license; export your own `WARP_LICENSE_KEY` to run the
-jar as shipped.
-
 Requires Docker (each test module starts and tears down a real, disposable `postgres:16-alpine`
 container via the plain `docker` CLI).
 

@@ -637,7 +637,7 @@ class TestStrict:
         b.close()
 
     def test_many_idle_consumers_do_not_pin_the_tiny_connection_pool(self, strict):
-        # 6 connections x 5 channels = 30 idle consumers (the license tier caps concurrent TCP sessions, so many channels, few connections)
+        # 6 connections x 5 channels = 30 idle consumers: many channels over few connections
         conns = []
         for i in range(6):
             c = blocking(strict, user="alice", password="s3cret")

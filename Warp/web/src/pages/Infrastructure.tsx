@@ -10,7 +10,7 @@ import {
 import { maturityFor } from '../api/maturity'
 import {
   Button, CopyButton, DataTable, EmptyState, Field, IconButton, KpiStrip, Loading, MaturityTag, Meter, NameCell, Notice, PageHeader, Section,
-  StatusPill, Tabs, Tag, formatLicenseLimit, type KpiItem,
+  StatusPill, Tabs, Tag, type KpiItem,
 } from '../components/ui'
 import { errorText, targetOf, useLoad } from '../hooks'
 import { AdvancedRouting, BackendEditor, ConnectPanel, Health, RoutesSection, StoreTags, WriteNotice, storeLabel } from './infra/parts'
@@ -170,7 +170,7 @@ export default function Infrastructure() {
   const kpis: KpiItem[] = [
     { label: 'Warp nodes', value: nodes.data && nodes.data.length > 0 ? `${upNodes} / ${nodes.data.length}` : '—',
       hint: nodes.data && nodes.data.length > 0 ? (upNodes === nodes.data.length ? 'all reporting' : `${nodes.data.length - upNodes} stale`) : 'no node heartbeats' },
-    { label: 'Backends', value: data ? `${data.backendCount} / ${formatLicenseLimit(data.maxBackends)}` : '—',
+    { label: 'Backends', value: data ? `${data.backendCount}` : '—',
       hint: data ? `${data.sets.length} set${data.sets.length === 1 ? '' : 's'}${probed.length > 0 ? ` · ${unreachable === 0 ? 'all reachable' : `${unreachable} unreachable`}` : ''}` : undefined },
     { label: 'Pool utilization', value: poolMax > 0 ? `${Math.round((poolActive / poolMax) * 100)}%` : '—',
       hint: poolMax > 0 ? `${poolActive} of ${poolMax} connections in use` : 'no pool opened yet' },
@@ -236,7 +236,7 @@ export default function Infrastructure() {
           {!data && !error && <Loading>Loading backend sets…</Loading>}
           {data && (
             <p className={styles.help}>
-              {data.backendCount} of {formatLicenseLimit(data.maxBackends)} backends used on this license. A protocol frontend serves the set that holds
+              {data.backendCount} backend{data.backendCount === 1 ? '' : 's'} configured. A protocol frontend serves the set that holds
               the <code>default</code> backend unless told to serve another one -- use the “Serve from …” action in a store's row below,
               or set <code>WARP_&lt;PROTOCOL&gt;_SET</code>.
             </p>

@@ -97,7 +97,7 @@ function StartMigrationForm({ connections, onStarted }: { connections: Connectio
         <Field label="Warp password" htmlFor="ms-password">
           <Input id="ms-password" type="password" value={grpcPassword} onChange={(e) => setGrpcPassword(e.target.value)} />
         </Field>
-        <Field label="Parallelism (Enterprise license required for >1)" htmlFor="ms-parallelism">
+        <Field label="Parallelism" htmlFor="ms-parallelism">
           <Input id="ms-parallelism" value={parallelism} onChange={(e) => setParallelism(e.target.value)} />
         </Field>
       </FormGrid>
@@ -166,9 +166,7 @@ function JobsPanel({ jobs, onStop }: { jobs: MigrationJobState[]; onStop: (id: s
 
 /**
  * Migration Service's "Launch" tab -- starts a real sayonora-migration Coordinator run server-side
- * (see MigrationJobRunner's own javadoc) via POST /api/migration/jobs. Parallelism above 1 is an
- * Enterprise feature -- the migration engine itself (not this page) silently runs serial without a
- * license, so nothing here fakes or duplicates that enforcement.
+ * (see MigrationJobRunner's own javadoc) via POST /api/migration/jobs.
  *
  * On a successful start, remembers the target connection (see lastTargetConnection.ts) and jumps
  * straight to the Status tab -- the whole point of tracking a job is watching it move, and making
@@ -210,7 +208,7 @@ export default function MigrationServiceLaunch() {
       <DmsTabs tabs={MIGRATION_SERVICE_TABS} />
       <PageHeader
         title="Data sync"
-        subtitle="Launch massively-parallel migration runs (sayonora-migration) writing into Warp over its own gRPC driver. Massively parallel throughput (parallelism > 1, and multi-process distributed coordination) requires an Enterprise Warp license — without one, migrations run correctly but serially, one partition at a time."
+        subtitle="Launch massively-parallel migration runs (sayonora-migration) writing into Warp over its own gRPC driver."
       />
       <StartMigrationForm connections={connections} onStarted={handleStarted} />
       <JobsPanel jobs={jobs} onStop={handleStop} />

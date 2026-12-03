@@ -62,33 +62,6 @@ public final class Main {
         configStore.ensureSchema();
         com.sayonora.warp.config.NodeRegistry.ensureSchema(options);
 
-        // License-tier instance cap -- checked here, before ANYTHING else starts (no config
-        // bootstrap, no backend registry, no accept loop), since a Developer-tier install already
-        // at its instance cap should refuse to come up at all, not partially start and then reject
-        // connections. Counts every OTHER currently-live instance via the same warp_nodes
-        // table NodeRegistry.start() will begin heartbeating into further down -- this instance's
-        // own row doesn't exist yet, so +1 for itself is exact, not an estimate.
-        com.sayonora.warp.license.License license = com.sayonora.warp.license.License.current();
-        if (license.tier() == com.sayonora.warp.license.LicenseTier.DEVELOPER) {
-            int liveElsewhere = com.sayonora.warp.config.NodeRegistry.countLive(options);
-            int max = license.maxInstances();
-            if (liveElsewhere + 1 > max) {
-                log.error("license: refusing to start -- Developer edition is capped at {} Warp "
-                        + "instance(s), and {} are already live (this would be number {}). Stop one of "
-                        + "the running instances, or set WARP_LICENSE_KEY to an Enterprise license, "
-                        + "which has no instance limit. See the Pricing section of the docs.",
-                        max, liveElsewhere, liveElsewhere + 1);
-                System.exit(1);
-                return;
-            }
-            log.info("license: Developer edition -- {} of {} instance slot(s) now in use, capped at "
-                    + "{} concurrent connections/instance and {} Postgres backend(s). Free forever; "
-                    + "not licensed for commercial production use. See the Pricing section of the docs.",
-                    liveElsewhere + 1, max, license.maxConnectionsPerInstance(), license.maxBackends());
-        } else {
-            log.info("license: Enterprise edition verified for '{}'{} -- no Developer-tier limits apply",
-                    license.licensedTo(), license.expiresAt() == null ? " (perpetual)" : " (expires " + license.expiresAt() + ")");
-        }
         // Built-in ACME (Let's Encrypt): must run before any HTTPS listener resolves its TLS material. Never throws;
         // a bad configuration logs "ACME is NOT enabled: <reason>" and Warp continues.
         com.sayonora.warp.tls.acme.AcmeService.start(options, System.getenv());
@@ -1457,23 +1430,6 @@ public final class Main {
         return value == null || value.isBlank() ? defaultValue : Long.parseLong(value);
     }
 
-    /** Every TCP session handler ({@code PgWireSessionHandler}, {@code MySqlWireSessionHandler},
-     * etc.) gets submitted through here rather than a bare {@code sessionExecutor.submit(handler)}
-     * -- {@code connectionGate.acceptTcp} increments its live-connection count on accept (see its
-     * javadoc), and this is the one place that guarantees the matching {@code release()} on every
-     * exit path (normal return, an uncaught exception, doesn't matter), without needing to touch
-     * any individual session handler's own {@code run()} method. */
-    private static void submitSession(ExecutorService sessionExecutor, com.sayonora.warp.acl.ConnectionGate connectionGate,
-            Runnable session) {
-        sessionExecutor.submit(() -> {
-            try {
-                session.run();
-            } finally {
-                connectionGate.release();
-            }
-        });
-    }
-
     @FunctionalInterface
     private interface SessionFactory {
         Runnable create(Socket clientSocket) throws Exception;
@@ -1506,22 +1462,15 @@ public final class Main {
                 }
                 continue;
             }
-            boolean gated = false;
             try {
                 clientSocket.setTcpNoDelay(true);
                 if (!connectionGate.acceptTcp(clientSocket)) {
                     continue;
                 }
-                gated = true;
-                Runnable session = sessionFactory.create(clientSocket);
-                submitSession(sessionExecutor, connectionGate, session);
-                gated = false; // submitSession's finally now owns the release
+                sessionExecutor.submit(sessionFactory.create(clientSocket));
             } catch (Exception e) {
                 log.warn("{} listener: dropping a connection that could not be served ({}); listener keeps running",
                         listenerName, e.toString());
-                if (gated) {
-                    connectionGate.release();
-                }
                 try {
                     clientSocket.close();
                 } catch (IOException ignored) {

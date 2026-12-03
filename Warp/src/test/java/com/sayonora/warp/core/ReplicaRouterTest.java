@@ -40,7 +40,7 @@ class ReplicaRouterTest {
     void replicasAreParsedOntoThePrimaryWithItsCredentialsAndNotRegisteredAsBackends() {
         BackendRegistry registry = BackendRegistry.fromConfig(SPEC, null);
         assertEquals(2, registry.replicaSpecsOf("pg").size());
-        assertEquals(1, registry.all().size(), "replicas must not become routable/license-counted backends");
+        assertEquals(1, registry.all().size(), "replicas must not become routable backends");
         var replicas = registry.replicaRouter().replicasOf("pg");
         assertEquals("pg#1", replicas.get(0).id());
         assertEquals("u", replicas.get(0).target().user());

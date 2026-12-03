@@ -17,14 +17,8 @@ import org.junit.jupiter.api.Test;
  */
 class BackendRegistryTest {
 
-    // Exactly 3 spec-registered backends -- BackendRegistry.fromConfig enforces the Developer-
-    // edition backend-count cap (License.DEVELOPER_MAX_BACKENDS == 3) against spec entries before
-    // staticExtraTargets, and no WARP_LICENSE_KEY is set in the test environment, so a 4th here
-    // would silently be skipped rather than actually testing group validation against it. Three
-    // different engines (Postgres/Oracle/MySQL) is already enough to prove a group can mix
-    // engines; SQL Server and MongoDB are exercised the same way in
-    // RouterStageTest's group-expansion tests, which register backends via a
-    // staticExtraTargets-bypassing path instead.
+    // Three different engines (Postgres/Oracle/MySQL) are enough to prove a group can mix engines; SQL Server and
+    // MongoDB are exercised the same way in RouterStageTest's group-expansion tests.
     private static final String BACKENDS = "pg=jdbc:postgresql://h:5432/db|u|p"
             + ";ora=jdbc:oracle:thin:@h:1521:xe|u|p"
             + ";mysql=jdbc:mysql://h:3306/db|u|p";

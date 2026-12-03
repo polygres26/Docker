@@ -1,24 +1,18 @@
 package com.sayonora.warp.grpc;
 
-import com.sayonora.warp.core.ConnectionLimiter;
+import com.sayonora.warp.core.ActiveCalls;
 import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
-import io.grpc.Status;
 
-final class ConnectionLimitInterceptor implements ServerInterceptor {
+final class ActiveCallInterceptor implements ServerInterceptor {
 
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
             ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        if (!ConnectionLimiter.tryAcquire()) {
-            call.close(Status.RESOURCE_EXHAUSTED.withDescription(
-                    "warp edition connection limit reached"), headers);
-            return new ServerCall.Listener<>() {
-            };
-        }
+        ActiveCalls.acquire();
         ServerCall.Listener<ReqT> listener = next.startCall(call, headers);
         return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
             private boolean released;
@@ -38,7 +32,7 @@ final class ConnectionLimitInterceptor implements ServerInterceptor {
             private void releaseOnce() {
                 if (!released) {
                     released = true;
-                    ConnectionLimiter.release();
+                    ActiveCalls.release();
                 }
             }
         };

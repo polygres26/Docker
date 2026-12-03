@@ -45,7 +45,7 @@
   });
 
   // Active-section highlight in the sticky nav -- only meaningful for same-page hash links
-  // (index.html's #pricing/#faq/#contact); Warp/PolyAdvisor/Docs are real page links now and
+  // (index.html's #faq/#contact); Warp/PolyAdvisor/Docs are real page links now and
   // simply don't match any on-page section, so they're left alone rather than guessed at.
   var navLinks = document.querySelectorAll('.siteNav a[href^="#"]');
   var sections = Array.prototype.map.call(navLinks, function (a) {

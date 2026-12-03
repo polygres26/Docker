@@ -176,9 +176,9 @@ public final class BackendConnectionPools {
         // one only while a transaction or backend session state is open (SessionConnectionLease), so this pool
         // only has to cover peak CONCURRENT WORK, not the number of connected clients. The default of 30 stays
         // generous on purpose: with WARP_MULTIPLEX_SESSIONS=false every session holds one for its whole life
-        // again (then it must exceed License.DEVELOPER_MAX_CONNECTIONS, 25), and Warp's own internal borrowers
-        // (schema checks, failed-statement log, node registry) draw from the same pool. An Enterprise
-        // deployment with no connection ceiling should size it to its real backend capacity.
+        // again (then it must exceed the number of connected clients), and Warp's own internal borrowers
+        // (schema checks, failed-statement log, node registry) draw from the same pool. Size it to the
+        // backend's real capacity.
         config.setMaximumPoolSize(intEnv("WARP_POOL_MAX_SIZE", 30));
 
         config.setConnectionTimeout(longEnv("WARP_POOL_CONNECT_TIMEOUT_MS", 5_000));

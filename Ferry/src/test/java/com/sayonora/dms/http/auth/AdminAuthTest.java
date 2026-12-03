@@ -5,9 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sayonora.dms.core.AuditLogStore;
-import com.sayonora.dms.core.DmsLicensingTestSupport;
-import com.sayonora.warp.license.LicenseTier;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class AdminAuthTest {
@@ -17,15 +14,9 @@ class AdminAuthTest {
         return new AuditLogStore(poolKey, "jdbc:hsqldb:mem:" + poolKey + ";shutdown=true");
     }
 
-    @AfterEach
-    void resetOverride() {
-        DmsLicensingTestSupport.reset();
-    }
-
     @Test
-    void adminLoginAlwaysWorksRegardlessOfLicense() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
-        AdminAuth auth = new AdminAuth(newAuditStore("admin-free"), "admin", "s3cret", null, null);
+    void adminLoginWorks() {
+        AdminAuth auth = new AdminAuth(newAuditStore("admin"), "admin", "s3cret", null, null);
 
         var token = auth.login("admin", "s3cret");
         assertTrue(token.isPresent());
@@ -34,18 +25,8 @@ class AdminAuthTest {
     }
 
     @Test
-    void viewerAccountIsIgnoredOnFreeTierEvenIfConfigured() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
-        AdminAuth auth = new AdminAuth(newAuditStore("viewer-free"), "admin", "s3cret", "viewer", "v13w");
-
-        assertTrue(auth.login("viewer", "v13w").isEmpty(), "viewer creds should be inert without Enterprise");
-        assertTrue(auth.login("admin", "s3cret").isPresent(), "admin login still works");
-    }
-
-    @Test
-    void viewerAccountWorksUnderEnterpriseAndGetsViewerRole() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.ENTERPRISE);
-        AdminAuth auth = new AdminAuth(newAuditStore("viewer-ent"), "admin", "s3cret", "viewer", "v13w");
+    void configuredViewerAccountGetsViewerRole() {
+        AdminAuth auth = new AdminAuth(newAuditStore("viewer"), "admin", "s3cret", "viewer", "v13w");
 
         var token = auth.login("viewer", "v13w");
         assertTrue(token.isPresent());
@@ -54,7 +35,6 @@ class AdminAuthTest {
 
     @Test
     void ssoIssuedSessionsAreAlwaysAdminRole() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
         AdminAuth auth = new AdminAuth(newAuditStore("sso"), "admin", "s3cret", null, null);
         String token = auth.issueSessionFor("someone@example.com");
         assertEquals(Role.ADMIN, auth.sessionOf(token).orElseThrow().role());
@@ -63,7 +43,6 @@ class AdminAuthTest {
 
     @Test
     void logoutInvalidatesTheSession() {
-        DmsLicensingTestSupport.forceTier(LicenseTier.DEVELOPER);
         AdminAuth auth = new AdminAuth(newAuditStore("logout"), "admin", "s3cret", null, null);
         String token = auth.login("admin", "s3cret").orElseThrow();
         assertTrue(auth.isValid(token));

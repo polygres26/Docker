@@ -1,7 +1,6 @@
 package com.sayonora.dms.http.auth;
 
 import com.sayonora.dms.core.AuditLogStore;
-import com.sayonora.dms.core.DmsLicensing;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Optional;
@@ -10,9 +9,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Session auth for the admin console -- one always-available {@code ADMIN} account (unchanged
- * from before RBAC existed), plus an OPTIONAL second, Enterprise-only {@code VIEWER} account (see
- * {@code DmsLicensing#rbacAllowed}). Omnigate has a real OIDC-backed admin console ({@code
+ * Session auth for the admin console -- one always-available {@code ADMIN} account, plus an optional
+ * read-only {@code VIEWER} account. Omnigate has a real OIDC-backed admin console ({@code
  * com.omnigate.http.admin.auth}); this -- plus {@link SsoAuth} for bearer-token login -- is a
  * much smaller version that can be swapped for something like that later if a full identity
  * system becomes a real requirement.
@@ -23,11 +21,7 @@ import org.slf4j.LoggerFactory;
  * a guessable default in anything other than a throwaway local session.
  *
  * <p>Viewer credentials: {@code SAYONORA_VIEWER_USER}/{@code SAYONORA_VIEWER_PASSWORD}, both
- * optional -- if set but {@link DmsLicensing#rbacAllowed()} is {@code false} at startup, they're
- * logged as ignored and never activated (degrade, don't throw: an admin-console process
- * shouldn't refuse to start over a licensing mismatch on an optional second account -- see {@code
- * MigrationLicensing#enforceLocalParallelism}'s own javadoc for the same "clamp, don't throw"
- * reasoning applied elsewhere in this project).
+ * optional -- the viewer account exists only when both are set.
  *
  * <p>Sessions: opaque random tokens in an in-process map, each carrying a {@link Role} and the
  * username that created it, fixed TTL. Lost on process restart (no persistence) -- acceptable for
@@ -82,14 +76,7 @@ public class AdminAuth {
 
         boolean viewerConfigured = configuredViewerUser != null && !configuredViewerUser.isBlank()
                 && configuredViewerPassword != null && !configuredViewerPassword.isBlank();
-        if (viewerConfigured && !DmsLicensing.rbacAllowed()) {
-            log.warn("SAYONORA_VIEWER_USER/SAYONORA_VIEWER_PASSWORD are set, but role-based access "
-                    + "control (a second admin-console account) is an Enterprise feature -- set a "
-                    + "valid WARP_LICENSE_KEY to activate the viewer account. Ignoring it for now; "
-                    + "only the single admin account is usable.");
-            this.viewerUser = null;
-            this.viewerPassword = null;
-        } else if (viewerConfigured) {
+        if (viewerConfigured) {
             this.viewerUser = configuredViewerUser;
             this.viewerPassword = configuredViewerPassword;
             log.info("viewer account '{}' activated (read-only)", viewerUser);

@@ -230,7 +230,6 @@ public final class BackendSetsApi {
         }
         JsonObject out = new JsonObject();
         out.add("sets", sets);
-        out.addProperty("maxBackends", com.sayonora.warp.license.License.current().maxBackends());
         out.addProperty("backendCount", model.allBackends().size());
         out.add("stores", storesCatalog().get("stores"));
         out.add("connectionRouting", routesJson(registry));

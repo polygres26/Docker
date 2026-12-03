@@ -28,7 +28,6 @@ final class AmqpConnection implements Runnable {
     private final AmqpWireServer server;
     private final AmqpBroker br;
     private final Socket socket;
-    private final Runnable onClose;
     private DataInputStream in;
     private OutputStream out;
     private final Object writeLock = new Object();
@@ -44,11 +43,10 @@ final class AmqpConnection implements Runnable {
     private volatile long lastWrite = System.currentTimeMillis();
     private ScheduledFuture<?> hbTask;
 
-    AmqpConnection(AmqpWireServer server, AmqpBroker br, Socket socket, Runnable onClose) {
+    AmqpConnection(AmqpWireServer server, AmqpBroker br, Socket socket) {
         this.server = server;
         this.br = br;
         this.socket = socket;
-        this.onClose = onClose;
         this.connId = br.newConnId();
     }
 
@@ -581,6 +579,5 @@ final class AmqpConnection implements Runnable {
         }
         exclusiveQueues.clear();
         abort();
-        onClose.run();
     }
 }

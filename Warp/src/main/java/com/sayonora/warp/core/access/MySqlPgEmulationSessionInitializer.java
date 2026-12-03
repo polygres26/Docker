@@ -56,11 +56,6 @@ public final class MySqlPgEmulationSessionInitializer implements NativeRlsSessio
         if (!com.sayonora.warp.core.PgMysqlSupport.isAvailable(connection)) {
             return;
         }
-        // Enterprise-only -- see DbCompatLicensing's own javadoc. Free tier: the session just
-        // runs against plain Postgres semantics, same as pg_mysql not being installed at all.
-        if (!com.sayonora.warp.license.DbCompatLicensing.dbEmulationAllowed()) {
-            return;
-        }
         SessionStateReconciler.ensureEmulation(connection, st, "mysql");
     }
 }

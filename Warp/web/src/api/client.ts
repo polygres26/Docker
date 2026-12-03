@@ -508,7 +508,6 @@ export type ConnectionRouteDraft = Pick<ConnectionRoute, 'database' | 'target'>
 export interface BackendSetsResponse {
   connectionRouting: ConnectionRouting
   sets: BackendSetInfo[]
-  maxBackends: number
   backendCount: number
   stores: StoreInfo[]
 }

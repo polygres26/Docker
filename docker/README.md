@@ -75,4 +75,5 @@ build-it-yourself path.
 
 ## License
 
-MIT — see each image's own repo for details.
+Everything here is free for everyone: no license key, no limits. Warp, Ferry, the migration engine
+and Shim are released under the MIT license; see the `LICENSE` file in each of their folders.

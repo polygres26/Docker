@@ -18,16 +18,14 @@ final class KafkaSession implements Runnable {
 
     private final KafkaWireServer server;
     private final Socket socket;
-    private final Runnable onClose;
     private final KafkaBroker.Conn conn = new KafkaBroker.Conn();
 
     private boolean authenticated;
     private int saslState; // 0 none, 1 handshake done (v1: expect SaslAuthenticate), 2 handshake v0: next frame is a raw token
 
-    KafkaSession(KafkaWireServer server, Socket socket, Runnable onClose) {
+    KafkaSession(KafkaWireServer server, Socket socket) {
         this.server = server;
         this.socket = socket;
-        this.onClose = onClose;
         this.authenticated = !server.authRequired();
         this.conn.clientHost = "/" + socket.getInetAddress().getHostAddress();
     }
@@ -65,8 +63,6 @@ final class KafkaSession implements Runnable {
             // client gone
         } catch (RuntimeException e) {
             log.warn("kafkawire: connection closed after an unexpected error", e);
-        } finally {
-            onClose.run();
         }
     }
 

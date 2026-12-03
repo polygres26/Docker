@@ -79,8 +79,7 @@ def infra():
 def warp(infra):
     # no WARP_BACKENDS: the implicit `default` backend (the config Postgres) is migrated into the
     # "default" set without any rewrite
-    # Developer tier: test_neo4j_only_once_per_set_and_license_cap asserts its backend cap
-    proc = WarpProcess(infra[0], "WARP_SQSWIRE_PORT", frontend_name="sqswire", developer_tier=True,
+    proc = WarpProcess(infra[0], "WARP_SQSWIRE_PORT", frontend_name="sqswire",
                        extra_env={**FRONTEND_SETS, **isolated_ports("WARP_SQSWIRE_PORT")})
     yield proc
     proc.close()
@@ -100,7 +99,7 @@ def test_existing_config_migrates_into_the_default_set(api):
     assert b["name"] == "default" and b["type"] == "postgres" and b["enabledStores"] == []
     assert b["canHostStores"] is True and b["health"]["ok"] is True
     assert "password" not in b and "postgres:postgres" not in json.dumps(b)  # no credentials leak
-    assert data["maxBackends"] == 3
+    assert "maxBackends" not in data
     assert {s["id"] for s in data["stores"]} == {"influxdb", "mongodb", "sqs", "neo4j", "opensearch", "dynamodb", "s3", "redis", "azblob", "azqueue", "aztable", "gcs", "bigtable", "pubsub", "firestore", "datastore", "sns", "kinesis", "awsparams", "cql", "kafka", "gremlin", "cosmos", "amqp"}
 
 
@@ -198,7 +197,7 @@ def test_stores_only_on_postgres_backends(api):
     assert r.status_code == 400
 
 
-def test_neo4j_only_once_per_set_and_license_cap(api, infra):
+def test_neo4j_only_once_per_set(api, infra):
     pg3 = infra[2]
     r = api.call("POST", "/api/backend-sets/analytics/backends", {
         "name": "pg3", "url": pg_url(pg3), "user": "postgres", "password": "postgres",
@@ -213,10 +212,6 @@ def test_neo4j_only_once_per_set_and_license_cap(api, infra):
     assert s["stores"]["dynamodb"]["hosts"] == ["pg2", "pg3"] and s["stores"]["dynamodb"]["sharded"] is True
     assert {"dynamodb"} <= {x["store"] for x in r.json()["rebalanceRequired"]}
     assert "_dynamo_tables" in tables(pg3)
-    # Developer license: default + pg2 + pg3 is the cap
-    r = api.call("POST", "/api/backend-sets/analytics/backends", {
-        "name": "pg4", "url": pg_url(pg3), "user": "postgres", "password": "postgres"})
-    assert r.status_code == 400 and "capped" in r.json()["error"]
 
 
 def test_disable_a_store_keeps_its_tables(api, infra):

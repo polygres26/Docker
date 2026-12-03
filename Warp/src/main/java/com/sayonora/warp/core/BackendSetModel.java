@@ -441,11 +441,6 @@ public final class BackendSetModel {
         if (!trusted.isTrusted(url)) {
             throw new ModelException(400, "the host of this backend is not in WARP_TRUSTED_BACKEND_HOSTS");
         }
-        int max = com.sayonora.warp.license.License.current().maxBackends();
-        if (backends.size() >= max) {
-            throw new ModelException(400, "license: this edition is capped at " + max + " backends of any engine ("
-                    + backends.size() + " already configured) -- remove one or use an Enterprise license");
-        }
         Backend b = new Backend(name, url.trim(), user, password, fallback == null || fallback.isBlank() ? null
                 : fallback.trim(), blankToNull(description), List.copyOf(stores == null ? List.of() : stores), set,
                 normalizedReplicas, normalizedMode.isEmpty() ? null : normalizedMode);
