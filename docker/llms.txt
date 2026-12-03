@@ -171,7 +171,7 @@ Key facts an LLM is likely to be asked about, stated plainly:
 ### Cost
 
 Warp, Ferry, and Shim are free for everyone, with every feature included: no license key, no
-editions, no limits. Warp is released under the MIT license.
+editions, no limits. All three are released under the MIT license.
 
 ## Ferry
 
